@@ -1,6 +1,6 @@
 # Xiaomi Pad 6S Pro 12.4 (`sheng`) — Native-Parity Linux Workstation & LineageOS 23.2 Stack
 
-> **Android 16 (LineageOS 23.2) + Bare-Metal Debian 13 KDE Plasma 6 Wayland Workstation on Snapdragon 8 Gen 2 (`SM8550-AB`)** — featuring a custom **Qualcomm Iris3 VA-API 1.22** hardware video driver, **5× SDM HWC Multi-Plane Zero-Copy Direct Scanout**, **Turnip KGSL UBWC Wayland WSI**, **2K@120Hz External Display Engine**, and **Conditional Android 16 Desktop Windowing**.
+> **Android 16 (LineageOS 23.2) + Bare-Metal Debian 13 KDE Plasma 6 Wayland Workstation on Snapdragon 8 Gen 2 (`SM8550-AB`)** — featuring a custom **Qualcomm Iris3 VA-API 1.22** hardware video driver, **5× SDM HWC Multi-Plane Zero-Copy Direct Scanout**, **Turnip KGSL UBWC Wayland WSI**, **Universal USB-C Dock & Dynamic External Display Engine**, and **Conditional Android 16 Desktop Windowing**.
 
 ---
 
@@ -16,9 +16,10 @@ This repository consolidates the full open-source implementation, device tree, `
 - **Turnip KGSL UBWC `zwp_linux_dmabuf_v1` WSI + Native Qt6 Vulkan**: Implicit Vulkan layer (`libVkLayer_sheng_drm.so`) intercepts Wayland swapchains to export true UBWC DMA-BUFs (eliminating Turnip KGSL's `wl_shm` CPU copy fallback), enabling `plasmashell` & Qt6 apps on native `QSG_RHI_BACKEND=vulkan` and Chrome on native Skia `GaneshVulkan`.
 - **SM8550 WALT Mid-Core Scheduling & 8-Core Exposure**: Session-scoped `core_ctl` disable (`cpu3`/`cpu7`) exposes all 8 cores (`nproc=8`) while Linux runs (restoring stock Android battery policy on freeze/stop), and foreground `uclamp.min` (`28%`/`30%`) lifts Chrome/KWin off tiny A510 cores onto A715 mid cores just like Native Android.
 - **Input-Driven Adaptive Refresh (`30 / 60 / 144 Hz` LCD & `60 / 120 Hz` External DP SW Pacing)**: Instant `144 Hz` / `120 Hz` on touch/pointer/keyboard, stepping smoothly down to `60 Hz` after `1.5s` input quiet (even under continuous web `requestAnimationFrame` loops, with zero external DP hardware retrains) and `30 Hz` at static idle.
-- **2K@120Hz External Display Engine & Conditional Desktop Windowing**:
-  - Event-driven `19-sheng-dp-guard.sh` (stops vendor `batterysecret` PD `DR_SWAP` storm while DP is connected, read-only DPCD `0x0210..0x0213` lane-error monitoring, USB3 5Gbps U0 crosstalk quiesce).
-  - `ShengExtDisplay` v1.4 (Material Design 3 UI, 4 display modes: Extend / External-Only / Mirror / Internal-Only, Extend-mode Primary Display switcher, HWC hardware `SOLID_COLOR` external monitor brightness dim layer, interactive MD3 & KDE Plasma 6 Volume/Brightness OSD, and **Conditional Android 16 Desktop Windowing** Quick Settings tile — defaults to fullscreen on cold boot, auto-enables on external display connect, preserves windows on unplug until manually turned off).
+- **Universal USB-C Dock Compatibility, Dynamic External Display Engine & Conditional Desktop Windowing**:
+  - Kernel-disassembly-verified (`msm_drm.ko`/`ps5169.ko`/`altmode-glink.ko`) `19-sheng-dp-guard.sh` (`0.00%` idle CPU, `debugfs_mounts=0`): full DPCD capability negotiation (`0000..0013`, `0060/0061/0090`, `0202..0206`, `0210..0217`, `0246`, `0400..040B`, `0500..050B`), dynamic SM8550 `widebus_mode=1` pixel-clock scaling (`min(675000, rate*lanes/6)` — full 4-lane direct 4K@60/2K@144 uncompressed or DSC alongside 2-lane USB3+DP docks), upstream Linux DRM OUI + USB VID:PID quirk database (`dock_quirks.conf`), smart DSC policy with self-learning blacklist rollback (`dock_learned_quirks.conf`), `DPCD 0x0246 bit5` no-Sink-CRC & branch-30bpp clean-lock validation, shared atomic debugfs lock, universal idle USB3 NIC U3 quiesce, and `batterysecret` PD `DR_SWAP` pause while DP is active.
+  - Power-user CLI (`sheng-dock-ctl status|quirks|set|trial-dsc|reset-learned|retrain|modes|diag`) + **99-assertion** multi-dock host simulation suite (`test_dock_compat.sh`).
+  - Minimalist `ShengExtDisplay` v1.5 (Material Design 3 dynamic resolution & refresh-rate selector adapting to any 1080p/2K/4K/ultrawide monitor via `parentModeId=-1` native mode filtering, 4 display modes with `external_only` Display-0 failsafe + auto self-heal, Extend-mode Primary Display switcher, HWC hardware `SOLID_COLOR` brightness dim layer, MD3 & KDE Plasma 6 OSD, and **Conditional Android 16 Desktop Windowing** Quick Settings tile).
 - **Hardware Peripherals & Audio**: Native `sheng-kbd-keepalive` (MiDevAuth mutual auth for Xiaomi Nanosic 8030 magnetic keyboard), 8KHz coalesced `sheng-input-mux` + `T88-2.4G` `fnmode=2` kernel `EVIOCSKEYCODE_V2` brightness remap + `#LINUX_KEY_LOCK`, PipeWire `512/48000` ↔ AAudio ring bridge (`0` underruns), and persistent TLS Wireless ADB.
 
 ---
@@ -57,10 +58,10 @@ Measured live on **Xiaomi Pad 6S Pro (`SM8550-AB`)** using identical local workl
 │   │   ├── sysctrl_helper/               #   Android root system controller (WALT uclamp, 8-core core_ctl, SF 1015)
 │   │   ├── dbus_bridges/                 #   Zero-poll KDE Power/Network/BT/Audio/Brightness D-Bus bridges
 │   │   ├── bwrap/ & scaling/             #   Sandbox & HiDPI helpers
-│   ├── extdisplay/                       # 2K120Hz external display stack & conditional Desktop Windowing
-│   │   ├── app/                          #   ShengExtDisplay v1.4 (MD3 UI, OSD capsule, Desktop Windowing QS Tile)
+│   ├── extdisplay/                       # Universal USB-C dock & dynamic external display stack + Desktop Windowing
+│   │   ├── app/                          #   ShengExtDisplay v1.5 (minimalist dynamic resolution/Hz MD3 UI, OSD, QS Tiles)
 │   │   ├── helper/                       #   ShengExtHelper (DisplayTopology, HWC dim layer, DesktopWindowingController)
-│   │   ├── dpfix/ & daemon/ & hotkey/    #   Event-driven DP 2K120Hz guard, display daemon, passive hotkey/uevent helper
+│   │   ├── dpfix/ & daemon/ & hotkey/    #   DPCD/OUI guard, dock_quirks.conf, sheng-dock-ctl CLI, 99-test matrix, daemon
 │   │   └── wireless_adb/                 #   Persistent TLS Wireless ADB service
 │   ├── init/ & scripts/                  # Boot, Magisk preseed orchestration, and init_boot patch helper
 │   ├── preseed/                          # Open-source script templates ONLY (no personal DBs or 3rd-party binaries)

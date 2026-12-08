@@ -22,12 +22,14 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 public class MainActivity extends Activity {
@@ -84,8 +86,23 @@ public class MainActivity extends Activity {
     private int mLocalBrightness = 100;
     private long mLastUserBrightnessMs = 0L;
 
-    private TextView mBtn120;
-    private TextView mBtn60;
+    // Dynamic resolution & refresh-rate selector (adapts to any external monitor & dock)
+    private static final long TARGET_MODE_OPTIMISTIC_HOLD_MS = 1800L;
+    private LinearLayout mOutputSpecCard;
+    private TextView mOutputSpecTitle;
+    private TextView mOutputSpecSubtitle;
+    private TextView mAutoBestPill;
+    private LinearLayout mOutputSelectorsWrap;
+    private LinearLayout mResPillRow;
+    private LinearLayout mHzPillRow;
+    private TextView mOutputHint;
+    private final Map<String, TextView> mResPills = new LinkedHashMap<>();
+    private final Map<Integer, TextView> mHzPills = new LinkedHashMap<>();
+    private String mLastResListKey = "";
+    private String mLastHzListKey = "";
+    private String mSelectedResForHz = "";
+    private String mOptimisticTargetMode = null;
+    private long mOptimisticTargetModeUntilMs = 0L;
 
     private final BroadcastReceiver mLocalReceiver = new BroadcastReceiver() {
         @Override
@@ -127,6 +144,10 @@ public class MainActivity extends Activity {
         mModeTitles.clear();
         mModeDescs.clear();
         mModeChecks.clear();
+        mResPills.clear();
+        mHzPills.clear();
+        mLastResListKey = "";
+        mLastHzListKey = "";
         getWindow().setStatusBarColor(mTheme.surface);
         getWindow().setNavigationBarColor(mTheme.surface);
         setContentView(buildContentView());
@@ -312,24 +333,9 @@ public class MainActivity extends Activity {
         list.addView(buildSectionLabel("外接显示器亮度"), sectionLabelLp(14, 8));
         list.addView(buildBrightnessCard());
 
-        // 4. Section: 目标输出规格 (M3 Full-Pill Segmented Control)
+        // 4. Section: 目标输出规格 (Dynamic M3 Resolution & Refresh-Rate Selector)
         list.addView(buildSectionLabel("目标输出规格"), sectionLabelLp(14, 8));
-
-        LinearLayout segTrack = new LinearLayout(this);
-        segTrack.setOrientation(LinearLayout.HORIZONTAL);
-        segTrack.setPadding(dp(4), dp(4), dp(4), dp(4));
-        segTrack.setBackground(M3Theme.shape(mTheme.surfaceContainer, dp(999), 0, 0));
-
-        mBtn120 = buildSegmentPill("2560×1440 · 120Hz", () -> onSelectFreq("120"));
-        mBtn60 = buildSegmentPill("2560×1440 · 60Hz", () -> onSelectFreq("60"));
-        LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        p1.rightMargin = dp(4);
-        LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        segTrack.addView(mBtn120, p1);
-        segTrack.addView(mBtn60, p2);
-        list.addView(segTrack);
+        list.addView(buildOutputSpecCard());
 
         // Subtle M3 caption tip
         TextView shortcutTip = new TextView(this);
@@ -693,6 +699,130 @@ public class MainActivity extends Activity {
         return mBrightnessCard;
     }
 
+    private View buildOutputSpecCard() {
+        mOutputSpecCard = new LinearLayout(this);
+        mOutputSpecCard.setOrientation(LinearLayout.VERTICAL);
+        mOutputSpecCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        mOutputSpecCard.setBackground(M3Theme.shape(mTheme.surfaceContainer, dp(20), 0, 0));
+
+        // Top row: live output readout + M3 "自动最佳" pill
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout titleWrap = new LinearLayout(this);
+        titleWrap.setOrientation(LinearLayout.VERTICAL);
+
+        mOutputSpecTitle = new TextView(this);
+        mOutputSpecTitle.setTextColor(mTheme.onSurface);
+        mOutputSpecTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        mOutputSpecTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        mOutputSpecTitle.setFontFeatureSettings("tnum");
+        titleWrap.addView(mOutputSpecTitle);
+
+        mOutputSpecSubtitle = new TextView(this);
+        mOutputSpecSubtitle.setTextColor(mTheme.onSurfaceVariant);
+        mOutputSpecSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mOutputSpecSubtitle.setFontFeatureSettings("tnum");
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(2);
+        titleWrap.addView(mOutputSpecSubtitle, subLp);
+
+        topRow.addView(titleWrap, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        mAutoBestPill = buildDynamicChip("自动最佳", () -> onSelectTargetMode(StateStore.TARGET_MODE_AUTO));
+        LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        autoLp.leftMargin = dp(10);
+        topRow.addView(mAutoBestPill, autoLp);
+
+        mOutputSpecCard.addView(topRow);
+
+        // Hairline divider
+        View divider = new View(this);
+        divider.setBackgroundColor(mTheme.outlineVariant);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        divLp.topMargin = dp(12);
+        divLp.bottomMargin = dp(10);
+        mOutputSpecCard.addView(divider, divLp);
+
+        // Connected dynamic selector rows (Resolution pills + Refresh-Rate pills)
+        mOutputSelectorsWrap = new LinearLayout(this);
+        mOutputSelectorsWrap.setOrientation(LinearLayout.VERTICAL);
+
+        TextView resLabel = new TextView(this);
+        resLabel.setText("分辨率");
+        resLabel.setTextColor(mTheme.onSurfaceVariant);
+        resLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        resLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        LinearLayout.LayoutParams rlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlLp.bottomMargin = dp(6);
+        mOutputSelectorsWrap.addView(resLabel, rlLp);
+
+        HorizontalScrollView resScroll = new HorizontalScrollView(this);
+        resScroll.setHorizontalScrollBarEnabled(false);
+        resScroll.setHorizontalFadingEdgeEnabled(true);
+        resScroll.setFadingEdgeLength(dp(20));
+        resScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        mResPillRow = new LinearLayout(this);
+        mResPillRow.setOrientation(LinearLayout.HORIZONTAL);
+        resScroll.addView(mResPillRow, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        mOutputSelectorsWrap.addView(resScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView hzLabel = new TextView(this);
+        hzLabel.setText("刷新率");
+        hzLabel.setTextColor(mTheme.onSurfaceVariant);
+        hzLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        hzLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlLp.topMargin = dp(10);
+        hlLp.bottomMargin = dp(6);
+        mOutputSelectorsWrap.addView(hzLabel, hlLp);
+
+        HorizontalScrollView hzScroll = new HorizontalScrollView(this);
+        hzScroll.setHorizontalScrollBarEnabled(false);
+        hzScroll.setHorizontalFadingEdgeEnabled(true);
+        hzScroll.setFadingEdgeLength(dp(20));
+        hzScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        mHzPillRow = new LinearLayout(this);
+        mHzPillRow.setOrientation(LinearLayout.HORIZONTAL);
+        hzScroll.addView(mHzPillRow, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        mOutputSelectorsWrap.addView(hzScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        mOutputSpecCard.addView(mOutputSelectorsWrap);
+
+        // Disconnected / disabled / loading clean hint state
+        mOutputHint = new TextView(this);
+        mOutputHint.setTextColor(mTheme.onSurfaceVariant);
+        mOutputHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        mOutputSpecCard.addView(mOutputHint, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        return mOutputSpecCard;
+    }
+
+    private TextView buildDynamicChip(String text, Runnable onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tv.setFontFeatureSettings("tnum");
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setPadding(dp(14), dp(8), dp(14), dp(8));
+        tv.setOnClickListener(v -> onClick.run());
+        return tv;
+    }
+
     private TextView buildSectionLabel(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
@@ -766,24 +896,13 @@ public class MainActivity extends Activity {
         return card;
     }
 
-    private TextView buildSegmentPill(String text, Runnable onClick) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(12), dp(10), dp(12), dp(10));
-        tv.setOnClickListener(v -> onClick.run());
-        return tv;
-    }
-
     private void onSelectMode(String mode) {
         StateStore.DisplayState st = StateStore.readState(this);
         if (StateStore.MODE_EXTERNAL_ONLY.equals(mode) && !st.connected) {
             Toast.makeText(this, "未检测到外接显示器，无法启用“仅外接”模式", Toast.LENGTH_SHORT).show();
             return;
         }
-        StateStore.writeCommand(this, mode, st.freq, null);
+        StateStore.writeCommand(this, mode, null, null);
         st.mode = mode;
         applySelectionHighlight(st);
         String msg = "已切换为：" + StateStore.modeLabel(mode);
@@ -812,13 +931,81 @@ public class MainActivity extends Activity {
         mHandler.postDelayed(this::refreshUi, 750);
     }
 
-    private void onSelectFreq(String freq) {
+    private void onSelectResolution(String resKey) {
         StateStore.DisplayState st = StateStore.readState(this);
-        StateStore.writeCommand(this, st.mode, freq, null);
-        st.freq = freq;
-        applySelectionHighlight(st);
-        Toast.makeText(this, "目标输出已设为 2560×1440 @ " + freq + "Hz", Toast.LENGTH_SHORT).show();
-        mHandler.postDelayed(this::refreshUi, 900);
+        Map<String, List<Integer>> grouped = StateStore.groupModesByResolution(st.supportedModes);
+        List<Integer> rates = grouped.get(resKey);
+        if (rates == null || rates.isEmpty()) return;
+
+        int preferredHz = parseIntSafe(StateStore.monitorHz(st), -1);
+        StateStore.OutputMode curTarget = StateStore.parseOutputMode(effectiveTargetMode(st));
+        if (curTarget != null) {
+            preferredHz = curTarget.hz;
+        }
+        int pickHz = rates.contains(preferredHz) ? preferredHz : rates.get(0);
+        mSelectedResForHz = resKey;
+        onSelectTargetMode(resKey + "@" + pickHz);
+    }
+
+    private void onSelectRefreshRate(int hz) {
+        StateStore.DisplayState st = StateStore.readState(this);
+        Map<String, List<Integer>> grouped = StateStore.groupModesByResolution(st.supportedModes);
+        if (grouped.isEmpty()) return;
+
+        String resKey = mSelectedResForHz;
+        if (resKey == null || !grouped.containsKey(resKey)) {
+            String liveRes = normalizeResKey(st.res);
+            resKey = grouped.containsKey(liveRes) ? liveRes : grouped.keySet().iterator().next();
+        }
+        List<Integer> rates = grouped.get(resKey);
+        if (rates == null || !rates.contains(hz)) return;
+        onSelectTargetMode(resKey + "@" + hz);
+    }
+
+    private void onSelectTargetMode(String targetMode) {
+        String norm = StateStore.normalizeTargetMode(targetMode);
+        if (norm == null) return;
+
+        mOptimisticTargetMode = norm;
+        mOptimisticTargetModeUntilMs = SystemClock.uptimeMillis() + TARGET_MODE_OPTIMISTIC_HOLD_MS;
+
+        StateStore.writeTargetModeCommand(this, norm);
+        StateStore.DisplayState st = StateStore.readState(this);
+        st.targetMode = norm;
+        StateStore.OutputMode parsed = StateStore.parseOutputMode(norm);
+        if (parsed != null && st.connected && !StateStore.MODE_DISABLED.equals(st.mode)) {
+            st.res = parsed.resKey();
+            st.hz = String.valueOf(parsed.hz);
+        }
+        updateOutputSpecSection(st);
+
+        String toastMsg = StateStore.TARGET_MODE_AUTO.equals(norm)
+                ? "目标输出已设为：自动最佳"
+                : ("目标输出已设为：" + StateStore.formatTargetModeLabel(norm));
+        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show();
+        mHandler.postDelayed(this::refreshUi, 950);
+    }
+
+    private String effectiveTargetMode(StateStore.DisplayState st) {
+        if (mOptimisticTargetMode != null && SystemClock.uptimeMillis() < mOptimisticTargetModeUntilMs) {
+            return mOptimisticTargetMode;
+        }
+        String norm = (st != null) ? StateStore.normalizeTargetMode(st.targetMode) : null;
+        return (norm != null) ? norm : StateStore.TARGET_MODE_AUTO;
+    }
+
+    private static String normalizeResKey(String res) {
+        if (res == null) return "";
+        return res.trim().replace('×', 'x').replace('X', 'x');
+    }
+
+    private static int parseIntSafe(String raw, int fallback) {
+        if (raw == null || raw.isEmpty()) return fallback;
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (Exception ignored) {
+            return fallback;
+        }
     }
 
     private void refreshUi() {
@@ -841,12 +1028,12 @@ public class MainActivity extends Activity {
                 mStatusBadge.setText("● 已连接");
             }
             String nm = StateStore.monitorDisplayName(st);
-            String res = StateStore.formatRes(st.res);
-            String hz = StateStore.monitorHz(st);
+            String spec = StateStore.formatActiveResHz(st);
             if (StateStore.MODE_DISABLED.equals(st.mode)) {
                 mStatusDetail.setText(nm + " · 视频输出已关闭（拓展坞外设正常）");
             } else {
-                String detail = nm + " · " + res + "@" + hz + "Hz · 当前：" + StateStore.modeLabel(st.mode);
+                String detail = (spec.isEmpty() ? nm : (nm + " · " + spec))
+                        + " · 当前：" + StateStore.modeLabel(st.mode);
                 if (StateStore.isExternalPrimaryEffective(st)) {
                     detail += " · 主屏：外接";
                 }
@@ -917,8 +1104,7 @@ public class MainActivity extends Activity {
         updateDesktopWindowingSection(st);
         updatePrimarySection(st);
         updateBrightnessSection(st);
-        styleSegment(mBtn120, "120".equals(st.freq), "2560×1440 · 120Hz");
-        styleSegment(mBtn60, "60".equals(st.freq), "2560×1440 · 60Hz");
+        updateOutputSpecSection(st);
     }
 
     private void updatePrimarySection(StateStore.DisplayState st) {
@@ -1003,12 +1189,201 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void styleSegment(TextView tv, boolean selected, String baseLabel) {
-        tv.setText(selected ? "✓ " + baseLabel : baseLabel);
-        int bg = selected ? mTheme.primaryContainer : Color.TRANSPARENT;
-        int fg = selected ? mTheme.onPrimaryContainer : mTheme.onSurfaceVariant;
-        tv.setBackground(M3Theme.rippleShape(bg, mTheme.rippleColorOn(fg), dp(999), 0, 0));
-        tv.setTextColor(fg);
+    private void updateOutputSpecSection(StateStore.DisplayState st) {
+        if (mOutputSpecCard == null) return;
+
+        String targetMode = effectiveTargetMode(st);
+        boolean isAuto = StateStore.TARGET_MODE_AUTO.equals(targetMode);
+        StateStore.OutputMode parsedTarget = isAuto ? null : StateStore.parseOutputMode(targetMode);
+        boolean activeOutput = st.connected && !StateStore.MODE_DISABLED.equals(st.mode);
+        Map<String, List<Integer>> grouped = StateStore.groupModesByResolution(st.supportedModes);
+        boolean hasModes = activeOutput && !grouped.isEmpty();
+
+        styleChip(mAutoBestPill, isAuto, false, "自动最佳");
+
+        if (!st.connected) {
+            mOutputSpecTitle.setText("未连接外接显示器");
+            mOutputSpecSubtitle.setText("已保存偏好：" + StateStore.formatTargetModeLabel(targetMode));
+        } else if (StateStore.MODE_DISABLED.equals(st.mode)) {
+            mOutputSpecTitle.setText("视频输出已关闭");
+            mOutputSpecSubtitle.setText("已保存偏好：" + StateStore.formatTargetModeLabel(targetMode));
+        } else {
+            String liveRes = StateStore.formatRes(st.res);
+            String liveHz = StateStore.monitorHz(st);
+            String liveSpec;
+            if (!liveRes.isEmpty() && !liveHz.isEmpty()) {
+                liveSpec = liveRes + " · " + liveHz + "Hz";
+            } else if (!liveRes.isEmpty()) {
+                liveSpec = liveRes;
+            } else if (!liveHz.isEmpty()) {
+                liveSpec = liveHz + "Hz";
+            } else {
+                liveSpec = "";
+            }
+            mOutputSpecTitle.setText(liveSpec.isEmpty() ? "正在同步显示规格…" : ("当前输出 · " + liveSpec));
+            if (isAuto) {
+                mOutputSpecSubtitle.setText("自动最佳 · 按当前外接显示器自动匹配");
+            } else if (parsedTarget != null) {
+                List<Integer> targetRates = grouped.get(parsedTarget.resKey());
+                boolean supported = grouped.isEmpty()
+                        || (targetRates != null && targetRates.contains(parsedTarget.hz));
+                if (supported) {
+                    mOutputSpecSubtitle.setText("已指定目标：" + parsedTarget.displayFullLabel());
+                } else {
+                    mOutputSpecSubtitle.setText(
+                            "预设 " + parsedTarget.displayFullLabel() + " 当前屏不支持，已自动回退");
+                }
+            } else {
+                mOutputSpecSubtitle.setText("自动最佳 · 按当前外接显示器自动匹配");
+            }
+        }
+
+        if (!hasModes) {
+            mOutputSpecCard.setAlpha(st.connected ? 0.62f : 0.80f);
+            mOutputSelectorsWrap.setVisibility(View.GONE);
+            mOutputHint.setVisibility(View.VISIBLE);
+            if (!st.connected) {
+                mOutputHint.setText("连接外接显示器后自动加载可用规格");
+            } else if (StateStore.MODE_DISABLED.equals(st.mode)) {
+                mOutputHint.setText("切换至镜像、拓展或仅外接模式后可选择分辨率与刷新率");
+            } else {
+                mOutputHint.setText("正在读取显示器支持的分辨率与刷新率…");
+            }
+            return;
+        }
+
+        mOutputSpecCard.setAlpha(1.0f);
+        mOutputSelectorsWrap.setVisibility(View.VISIBLE);
+        mOutputHint.setVisibility(View.GONE);
+
+        String liveResKey = normalizeResKey(st.res);
+        int liveHz = parseIntSafe(StateStore.monitorHz(st), -1);
+
+        String chosenRes;
+        int chosenHz = -1;
+        if (!isAuto && parsedTarget != null && grouped.containsKey(parsedTarget.resKey())) {
+            chosenRes = parsedTarget.resKey();
+            List<Integer> rates = grouped.get(chosenRes);
+            if (rates != null && rates.contains(parsedTarget.hz)) {
+                chosenHz = parsedTarget.hz;
+            } else if (rates != null && !rates.isEmpty()) {
+                chosenHz = rates.get(0);
+            }
+        } else if (grouped.containsKey(liveResKey)) {
+            chosenRes = liveResKey;
+            List<Integer> rates = grouped.get(chosenRes);
+            if (rates != null && rates.contains(liveHz)) {
+                chosenHz = liveHz;
+            } else if (rates != null && !rates.isEmpty()) {
+                chosenHz = rates.get(0);
+            }
+        } else {
+            chosenRes = grouped.keySet().iterator().next();
+            List<Integer> rates = grouped.get(chosenRes);
+            if (rates != null && !rates.isEmpty()) {
+                chosenHz = rates.get(0);
+            }
+        }
+        mSelectedResForHz = chosenRes;
+
+        // Rebuild resolution pills only when available resolution set changes (preserves scroll)
+        StringBuilder resKeyBuilder = new StringBuilder();
+        for (String rKey : grouped.keySet()) {
+            if (resKeyBuilder.length() > 0) resKeyBuilder.append(',');
+            resKeyBuilder.append(rKey);
+        }
+        String resListKey = resKeyBuilder.toString();
+        if (!resListKey.equals(mLastResListKey)) {
+            mLastResListKey = resListKey;
+            mResPillRow.removeAllViews();
+            mResPills.clear();
+            int idx = 0;
+            int total = grouped.size();
+            for (final String rKey : grouped.keySet()) {
+                TextView pill = buildDynamicChip(
+                        StateStore.formatRes(rKey),
+                        () -> onSelectResolution(rKey));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (idx < total - 1) {
+                    lp.rightMargin = dp(8);
+                }
+                mResPillRow.addView(pill, lp);
+                mResPills.put(rKey, pill);
+                idx++;
+            }
+        }
+
+        for (Map.Entry<String, TextView> entry : mResPills.entrySet()) {
+            String rKey = entry.getKey();
+            boolean activeRes = rKey.equals(chosenRes);
+            styleChip(
+                    entry.getValue(),
+                    !isAuto && activeRes,
+                    isAuto && activeRes,
+                    StateStore.formatRes(rKey));
+        }
+
+        // Rebuild refresh-rate pills only when chosen resolution or its rates change
+        List<Integer> rates = grouped.get(chosenRes);
+        StringBuilder hzKeyBuilder = new StringBuilder(chosenRes).append(':');
+        if (rates != null) {
+            for (int i = 0; i < rates.size(); i++) {
+                if (i > 0) hzKeyBuilder.append(',');
+                hzKeyBuilder.append(rates.get(i));
+            }
+        }
+        String hzListKey = hzKeyBuilder.toString();
+        if (!hzListKey.equals(mLastHzListKey)) {
+            mLastHzListKey = hzListKey;
+            mHzPillRow.removeAllViews();
+            mHzPills.clear();
+            if (rates != null) {
+                for (int i = 0; i < rates.size(); i++) {
+                    final int rate = rates.get(i);
+                    TextView pill = buildDynamicChip(rate + "Hz", () -> onSelectRefreshRate(rate));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i < rates.size() - 1) {
+                        lp.rightMargin = dp(8);
+                    }
+                    mHzPillRow.addView(pill, lp);
+                    mHzPills.put(rate, pill);
+                }
+            }
+        }
+
+        for (Map.Entry<Integer, TextView> entry : mHzPills.entrySet()) {
+            int rate = entry.getKey().intValue();
+            boolean activeRate = (rate == chosenHz);
+            styleChip(
+                    entry.getValue(),
+                    !isAuto && activeRate,
+                    isAuto && activeRate,
+                    rate + "Hz");
+        }
+    }
+
+    private void styleChip(TextView tv, boolean primarySelected, boolean autoActive, String baseLabel) {
+        if (primarySelected) {
+            tv.setText("✓ " + baseLabel);
+            tv.setBackground(M3Theme.rippleShape(
+                    mTheme.primaryContainer, mTheme.rippleColorOn(mTheme.onPrimaryContainer),
+                    dp(999), 0, 0));
+            tv.setTextColor(mTheme.onPrimaryContainer);
+        } else if (autoActive) {
+            tv.setText(baseLabel);
+            tv.setBackground(M3Theme.rippleShape(
+                    mTheme.secondaryContainer, mTheme.rippleColorOn(mTheme.onSecondaryContainer),
+                    dp(999), dp(1.2f), M3Theme.withAlpha(mTheme.primary, 170)));
+            tv.setTextColor(mTheme.onSecondaryContainer);
+        } else {
+            tv.setText(baseLabel);
+            tv.setBackground(M3Theme.rippleShape(
+                    mTheme.surfaceContainerHighest, mTheme.rippleColorOn(mTheme.onSurfaceVariant),
+                    dp(999), 0, 0));
+            tv.setTextColor(mTheme.onSurfaceVariant);
+        }
     }
 
     private void openSystemDisplaySettings() {

@@ -66,17 +66,21 @@ public class StateReceiver extends BroadcastReceiver {
 
         if (StateStore.ACTION_SET_MODE.equals(action)) {
             String mode = intent.getStringExtra("mode");
+            String freq = intent.getStringExtra("freq");
+            String targetMode = intent.getStringExtra("target_mode");
             String primary = intent.getStringExtra("primary");
             String cmdAction = intent.getStringExtra("action");
             Integer extBrightness = intent.hasExtra("ext_brightness")
                     ? intent.getIntExtra("ext_brightness", 100)
                     : null;
             if (cmdAction != null && !cmdAction.isEmpty()) {
-                StateStore.writeCommand(context, null, null, null, null, cmdAction);
+                StateStore.writeCommand(context, null, null, null, null, null, cmdAction);
             } else if (StateStore.isValidMode(mode)
+                    || StateStore.isValidFreq(freq)
+                    || StateStore.isValidTargetMode(targetMode)
                     || StateStore.isValidPrimary(primary)
                     || extBrightness != null) {
-                StateStore.writeCommand(context, mode, null, primary, extBrightness, null);
+                StateStore.writeCommand(context, mode, freq, targetMode, primary, extBrightness, null);
             }
             return;
         }
@@ -135,8 +139,8 @@ public class StateReceiver extends BroadcastReceiver {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         String monitorName = StateStore.monitorDisplayName(st);
-        String res = StateStore.formatRes(st.res);
-        String hz = StateStore.monitorHz(st);
+        String spec = StateStore.formatActiveResHz(st);
+        String specPart = spec.isEmpty() ? "" : (" · " + spec);
         String title = "外接显示：" + StateStore.modeLabel(st.mode);
         if (StateStore.isExternalPrimaryEffective(st)) {
             title += "（外接为主屏）";
@@ -145,9 +149,9 @@ public class StateReceiver extends BroadcastReceiver {
         if (StateStore.MODE_DISABLED.equals(st.mode)) {
             detail = monitorName + " · 视频已关闭（点此切换模式）";
         } else if (st.internalOff) {
-            detail = monitorName + " · " + res + "@" + hz + "Hz · 平板屏幕已关闭（拔线自动恢复）";
+            detail = monitorName + specPart + " · 平板屏幕已关闭（拔线自动恢复）";
         } else {
-            detail = monitorName + " · " + res + "@" + hz + "Hz · 亮度 " + st.extBrightness + "%";
+            detail = monitorName + specPart + " · 亮度 " + st.extBrightness + "%";
         }
 
         Notification.Builder nb = new Notification.Builder(context, CHANNEL_ID)

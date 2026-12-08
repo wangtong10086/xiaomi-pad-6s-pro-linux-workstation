@@ -280,7 +280,7 @@ public class WinPActivity extends Activity {
                 dp(18), 0, 0));
         restoreBtn.setOnClickListener(v -> {
             cancelAutoApply();
-            StateStore.writeCommand(this, StateStore.MODE_EXTEND, mState.freq, "restore_internal");
+            StateStore.writeCommand(this, StateStore.MODE_EXTEND, null, "restore_internal");
             Toast.makeText(this, "正在恢复平板屏幕…", Toast.LENGTH_SHORT).show();
             finish();
             overridePendingTransition(0, 0);
@@ -637,7 +637,7 @@ public class WinPActivity extends Activity {
         }
 
         if (!mode.equals(mState.mode) || !fromAutoApply) {
-            StateStore.writeCommand(this, mode, mState.freq, null);
+            StateStore.writeCommand(this, mode, null, null);
             String msg = "已切换为：" + StateStore.modeLabel(mode);
             if (StateStore.MODE_EXTERNAL_ONLY.equals(mode)) {
                 msg += "（再按 Win+P 或拔线可恢复平板）";

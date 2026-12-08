@@ -51,7 +51,10 @@ public class ExtDisplayTileService extends TileService {
             if (StateStore.isExternalPrimaryEffective(st)) {
                 tile.setSubtitle("拓展 · 外接主屏");
             } else {
-                tile.setSubtitle(StateStore.modeLabel(st.mode) + " · " + StateStore.monitorHz(st) + "Hz");
+                String hz = StateStore.monitorHz(st);
+                tile.setSubtitle(hz.isEmpty()
+                        ? StateStore.modeLabel(st.mode)
+                        : (StateStore.modeLabel(st.mode) + " · " + hz + "Hz"));
             }
         }
         tile.updateTile();

@@ -90,9 +90,11 @@ PRODUCT_PACKAGES += \
     ShengBookmarksOverlay \
     sheng-winp-hotkey
 
-# External Display 4-Mode Controller Daemon & DP Link Stability Guard
+# External Display 4-Mode Controller Daemon, Universal Dock Quirk DB & DP Link Stability Guard
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/extdisplay/dpfix/sheng-dp-guard.sh:$(TARGET_COPY_OUT_SYSTEM)/etc/sheng/sheng-dp-guard.sh \
+    $(LOCAL_PATH)/extdisplay/dpfix/dock_quirks.conf:$(TARGET_COPY_OUT_SYSTEM)/etc/sheng/dock_quirks.conf \
+    $(LOCAL_PATH)/extdisplay/dpfix/sheng-dock-ctl:$(TARGET_COPY_OUT_SYSTEM)/bin/sheng-dock-ctl \
     $(LOCAL_PATH)/extdisplay/daemon/sheng-extdisplay-daemon.sh:$(TARGET_COPY_OUT_SYSTEM)/etc/sheng/sheng-extdisplay-daemon.sh \
     $(LOCAL_PATH)/extdisplay/daemon/sheng-wireless-adb.sh:$(TARGET_COPY_OUT_SYSTEM)/etc/sheng/sheng-wireless-adb.sh
 

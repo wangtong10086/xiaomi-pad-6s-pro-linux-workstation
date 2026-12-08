@@ -58,6 +58,15 @@ Sources live in `source/device/xiaomi/sheng/linux_desktop/` and `source/packages
 - **Keymaps & IME**: `Vendor_15d9_Product_00a3.{idc,kl}` and `Vendor_15d9_Product_00a4.{idc,kl}` configure the pogo keyboard/touchpad; `99-sheng-boot.sh` sets `show_ime_with_hard_keyboard=0` and suppresses Gboard's virtual-keyboard device override.
 - **Stylus**: `XiaomiPen`, `XiaomiPeripheralManager`, `TouchService`, and `NVTCapacitivePen*.idc` support the Xiaomi Focus Pen.
 
-## 6. Root, Magisk & Play Integrity Stack
+## 6. Universal USB-C Dock & External Display Architecture
+
+- **Kernel-Verified SM8550 DP Invariants (`msm_drm.ko` / `ps5169.ko` / `altmode-glink.ko`)**:
+  - `widebus_mode=1` pixel-clock validation checks `(pixel_clk_khz >> 1) <= max_pclk_khz` (hardware ceiling `675000 kHz`): uncompressed 24bpp caps cleanly at `min(675000, (link_rate_khz * lanes) / 6)` (`270000` for 2Ln HBR3, `360000` for 4Ln HBR2, `540000` for 4Ln HBR3, `675000` with DSC) — never capping 4-lane direct DP/HDMI 4K@60 or 2K@144 cables.
+  - `max_bw_code` is a validator (not a clamp) and must remain `30` to avoid silent RBR 1-lane fallback; `max_lclk_khz` is strictly limited to `{162000, 270000, 540000, 810000}`; `drm_dp/dpcd` writes are strictly 4-hex-char (writing `>=6` bytes triggers simulator mode); `drm_dp/crc` reads are strictly clock-guarded; `ps5169.ko` `eq*_tx`/`tx_gain` sysfs stores have a driver `~mask` bug and are never written.
+- **Userspace Stack (`device/xiaomi/sheng/extdisplay/`)**:
+  - `dpfix/sheng-dp-guard.sh`, `dpfix/dock_quirks.conf`, `dpfix/sheng-dock-ctl`, and `dpfix/test_dock_compat.sh` provide DPCD capability probing, layered upstream Linux DRM OUI + USB VID:PID quirks, smart DSC auto-negotiation (direct DP allows DSC; branch bridges default uncompressed with opt-in `trial-dsc` + automatic `dock_learned_quirks.conf` blacklist rollback), shared atomic debugfs locking, `DPCD 0x0246 bit5` no-Sink-CRC / branch-30bpp clean-lock validation, idle USB3 NIC quiesce, and `batterysecret` pause while DP is active.
+  - `daemon/sheng-extdisplay-daemon.sh` and `app/` (`ShengExtDisplay` v1.5) provide dynamic native mode enumeration (`parentModeId=-1` filtering, Android 16 mutated `defaultModeId` reset), `external_only` Display-0 failsafe with steady-state self-heal, Extend primary switching, HWC dim layer, and conditional Desktop Windowing.
+
+## 7. Root, Magisk & Play Integrity Stack
 
 `sheng` uses Magisk 31.1 (`31100`, user app), Zygisk Next 1.5.0, Vector v2.2, Specter v2.0.0, PlayIntegrityFork v19, and TrickyStore v1.4.1 with SELinux Enforcing and late `ro.debuggable=0` preserving `adb root`. Full architecture and verification procedures are documented in [integrity-and-root.md](integrity-and-root.md).

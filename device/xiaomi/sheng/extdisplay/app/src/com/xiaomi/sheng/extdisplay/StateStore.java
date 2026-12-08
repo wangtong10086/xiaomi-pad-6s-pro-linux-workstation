@@ -12,7 +12,12 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -32,6 +37,8 @@ public final class StateStore {
 
     public static final String PRIMARY_INTERNAL = "internal";
     public static final String PRIMARY_EXTERNAL = "external";
+
+    public static final String TARGET_MODE_AUTO = "auto";
 
     public static final String BACKEND_DDC = "ddc";
     public static final String BACKEND_HWC = "hwc";
@@ -70,10 +77,40 @@ public final class StateStore {
                 return t;
             });
 
+    public static final class OutputMode {
+        public final int width;
+        public final int height;
+        public final int hz;
+
+        public OutputMode(int width, int height, int hz) {
+            this.width = width;
+            this.height = height;
+            this.hz = hz;
+        }
+
+        public String resKey() {
+            return width + "x" + height;
+        }
+
+        public String specKey() {
+            return width + "x" + height + "@" + hz;
+        }
+
+        public String displayResLabel() {
+            return width + "×" + height;
+        }
+
+        public String displayFullLabel() {
+            return width + "×" + height + " · " + hz + "Hz";
+        }
+    }
+
     public static final class DisplayState {
         public boolean connected;
         public String mode = MODE_EXTEND;
-        public String freq = "120";
+        public String freq = "";
+        public String targetMode = TARGET_MODE_AUTO;
+        public final List<OutputMode> supportedModes = new ArrayList<>();
         public String primary = PRIMARY_INTERNAL;
         public int primaryDisplayId = Display.DEFAULT_DISPLAY;
         public int extBrightness = 100;
@@ -83,8 +120,8 @@ public final class StateStore {
         public String desktopSource = DESKTOP_SOURCE_BOOT_DEFAULT;
         public String extId = "";
         public String name = "";
-        public String res = "2560x1440";
-        public String hz = "120";
+        public String res = "";
+        public String hz = "";
         public boolean internalOff;
         public long ts;
     }
@@ -134,7 +171,15 @@ public final class StateStore {
             String m = kv.get("mode");
             if (isValidMode(m)) s.mode = m;
             String fr = kv.get("freq");
-            if ("120".equals(fr) || "60".equals(fr)) s.freq = fr;
+            if (isValidFreq(fr)) s.freq = fr;
+            String tm = normalizeTargetMode(kv.get("target_mode"));
+            if (tm != null) {
+                s.targetMode = tm;
+            }
+            String sm = kv.get("supported_modes");
+            if (sm != null && !sm.isEmpty()) {
+                s.supportedModes.addAll(parseSupportedModes(sm));
+            }
             String pri = kv.get("primary");
             if (isValidPrimary(pri)) s.primary = pri;
             try {
@@ -177,6 +222,7 @@ public final class StateStore {
                 s.connected = false;
                 s.internalOff = false;
                 s.primaryDisplayId = Display.DEFAULT_DISPLAY;
+                s.supportedModes.clear();
             } else if (extDisplay != null) {
                 s.connected = true;
                 fillFromDisplayIfMissing(s, extDisplay);
@@ -188,6 +234,7 @@ public final class StateStore {
                 s.connected = false;
                 s.internalOff = false;
                 s.primaryDisplayId = Display.DEFAULT_DISPLAY;
+                s.supportedModes.clear();
             }
         } else if (extDisplay != null) {
             s.connected = true;
@@ -268,13 +315,203 @@ public final class StateStore {
         }
         Display.Mode dm = d.getMode();
         if (dm != null) {
-            if (s.res == null || s.res.isEmpty()) {
-                s.res = dm.getPhysicalWidth() + "x" + dm.getPhysicalHeight();
+            int pw = dm.getPhysicalWidth();
+            int ph = dm.getPhysicalHeight();
+            int rhz = Math.round(dm.getRefreshRate());
+            if (pw > 0 && ph > 0) {
+                s.res = pw + "x" + ph;
             }
-            if (s.hz == null || s.hz.isEmpty()) {
-                s.hz = String.valueOf(Math.round(dm.getRefreshRate()));
+            if (rhz > 0) {
+                s.hz = String.valueOf(rhz);
             }
         }
+        if (s.supportedModes.isEmpty()) {
+            s.supportedModes.addAll(enumerateDisplayModes(d));
+        }
+        // Ensure active live mode is represented even if state file lagged
+        if (s.res != null && !s.res.isEmpty() && s.hz != null && !s.hz.isEmpty()) {
+            OutputMode active = parseOutputMode(s.res + "@" + s.hz);
+            if (active != null) {
+                boolean found = false;
+                for (OutputMode m : s.supportedModes) {
+                    if (m.width == active.width && m.height == active.height && m.hz == active.hz) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    s.supportedModes.add(active);
+                    sortOutputModes(s.supportedModes);
+                }
+            }
+        }
+    }
+
+    public static List<OutputMode> enumerateDisplayModes(Display d) {
+        List<OutputMode> out = new ArrayList<>();
+        if (d == null) return out;
+        Display.Mode[] modes;
+        try {
+            modes = d.getSupportedModes();
+        } catch (Exception ignored) {
+            return out;
+        }
+        if (modes == null) return out;
+
+        Map<String, OutputMode> dedup = new LinkedHashMap<>();
+        for (Display.Mode m : modes) {
+            if (m == null) continue;
+            if (isSyntheticMode(m)) continue;
+            int w = m.getPhysicalWidth();
+            int h = m.getPhysicalHeight();
+            int hz = Math.round(m.getRefreshRate());
+            if (w < 320 || h < 200 || hz < 20 || hz > 600) continue;
+            OutputMode om = new OutputMode(w, h, hz);
+            dedup.putIfAbsent(om.specKey(), om);
+        }
+        out.addAll(dedup.values());
+        sortOutputModes(out);
+        return out;
+    }
+
+    private static boolean isSyntheticMode(Display.Mode m) {
+        String s = m.toString();
+        if (s == null) return false;
+        if (s.contains("FLAG_ARR_RENDER_RATE")) {
+            return true;
+        }
+        int idx = s.indexOf("parentModeId=");
+        if (idx >= 0) {
+            int start = idx + "parentModeId=".length();
+            int end = start;
+            while (end < s.length()) {
+                char ch = s.charAt(end);
+                if ((ch >= '0' && ch <= '9') || (end == start && ch == '-')) {
+                    end++;
+                } else {
+                    break;
+                }
+            }
+            if (end > start) {
+                String val = s.substring(start, end);
+                if (!"-1".equals(val)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static List<OutputMode> parseSupportedModes(String csv) {
+        List<OutputMode> out = new ArrayList<>();
+        if (csv == null || csv.isEmpty()) return out;
+        Map<String, OutputMode> dedup = new LinkedHashMap<>();
+        String[] parts = csv.split(",");
+        for (String part : parts) {
+            OutputMode m = parseOutputMode(part);
+            if (m != null) {
+                dedup.putIfAbsent(m.specKey(), m);
+            }
+        }
+        out.addAll(dedup.values());
+        sortOutputModes(out);
+        return out;
+    }
+
+    public static void sortOutputModes(List<OutputMode> modes) {
+        Collections.sort(modes, new Comparator<OutputMode>() {
+            @Override
+            public int compare(OutputMode a, OutputMode b) {
+                long areaA = (long) a.width * (long) a.height;
+                long areaB = (long) b.width * (long) b.height;
+                if (areaA != areaB) return Long.compare(areaB, areaA);
+                if (a.width != b.width) return Integer.compare(b.width, a.width);
+                if (a.height != b.height) return Integer.compare(b.height, a.height);
+                return Integer.compare(b.hz, a.hz);
+            }
+        });
+    }
+
+    public static OutputMode parseOutputMode(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        if (s.endsWith("Hz") || s.endsWith("hz") || s.endsWith("HZ")) {
+            s = s.substring(0, s.length() - 2).trim();
+        }
+        int at = s.indexOf('@');
+        if (at <= 0 || at >= s.length() - 1) return null;
+        String resPart = s.substring(0, at).trim().replace('×', 'x').replace('X', 'x');
+        String hzPart = s.substring(at + 1).trim();
+        int x = resPart.indexOf('x');
+        if (x <= 0 || x >= resPart.length() - 1) return null;
+        try {
+            int w = Integer.parseInt(resPart.substring(0, x).trim());
+            int h = Integer.parseInt(resPart.substring(x + 1).trim());
+            int hz = Math.round(Float.parseFloat(hzPart));
+            if (w < 320 || w > 16384 || h < 200 || h > 16384 || hz < 20 || hz > 600) {
+                return null;
+            }
+            return new OutputMode(w, h, hz);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static String normalizeTargetMode(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        if (TARGET_MODE_AUTO.equalsIgnoreCase(s)) {
+            return TARGET_MODE_AUTO;
+        }
+        OutputMode m = parseOutputMode(s);
+        return (m != null) ? m.specKey() : null;
+    }
+
+    public static boolean isValidTargetMode(String targetMode) {
+        return normalizeTargetMode(targetMode) != null;
+    }
+
+    public static boolean isValidFreq(String freq) {
+        if (freq == null || freq.isEmpty()) return false;
+        try {
+            int hz = Integer.parseInt(freq.trim());
+            return hz >= 20 && hz <= 600;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static Map<String, List<Integer>> groupModesByResolution(List<OutputMode> modes) {
+        Map<String, List<Integer>> grouped = new LinkedHashMap<>();
+        if (modes == null) return grouped;
+        List<OutputMode> sorted = new ArrayList<>(modes);
+        sortOutputModes(sorted);
+        for (OutputMode m : sorted) {
+            String key = m.resKey();
+            List<Integer> rates = grouped.get(key);
+            if (rates == null) {
+                rates = new ArrayList<>();
+                grouped.put(key, rates);
+            }
+            if (!rates.contains(m.hz)) {
+                rates.add(m.hz);
+            }
+        }
+        for (List<Integer> rates : grouped.values()) {
+            Collections.sort(rates, Collections.reverseOrder());
+        }
+        return grouped;
+    }
+
+    public static String formatTargetModeLabel(String targetMode) {
+        String norm = normalizeTargetMode(targetMode);
+        if (norm == null || TARGET_MODE_AUTO.equals(norm)) {
+            return "自动最佳";
+        }
+        OutputMode m = parseOutputMode(norm);
+        return (m != null) ? m.displayFullLabel() : norm;
     }
 
     public static boolean isValidMode(String mode) {
@@ -310,12 +547,18 @@ public final class StateStore {
     }
 
     public static void writeCommand(Context ctx, String mode, String freq, String action) {
-        writeCommand(ctx, mode, freq, null, null, action);
+        writeCommand(ctx, mode, freq, null, null, null, action);
     }
 
     public static void writePrimaryCommand(Context ctx, String primary) {
         if (!isValidPrimary(primary)) return;
-        writeCommand(ctx, null, null, primary, null, null);
+        writeCommand(ctx, null, null, null, primary, null, null);
+    }
+
+    public static void writeTargetModeCommand(Context ctx, String targetMode) {
+        String norm = normalizeTargetMode(targetMode);
+        if (norm == null) return;
+        writeCommand(ctx, null, null, norm, null, null, null);
     }
 
     public static void writeCommand(
@@ -325,13 +568,31 @@ public final class StateStore {
             String primary,
             Integer extBrightness,
             String action) {
+        writeCommand(ctx, mode, freq, null, primary, extBrightness, action);
+    }
+
+    public static void writeCommand(
+            Context ctx,
+            String mode,
+            String freq,
+            String targetMode,
+            String primary,
+            Integer extBrightness,
+            String action) {
         StringBuilder sb = new StringBuilder();
         sb.append("seq=").append(System.currentTimeMillis()).append('_').append(System.nanoTime() & 0xFFFF).append('\n');
         if (mode != null && isValidMode(mode)) {
             sb.append("mode=").append(mode).append('\n');
         }
-        if ("120".equals(freq) || "60".equals(freq)) {
-            sb.append("freq=").append(freq).append('\n');
+        String normTm = (targetMode != null) ? normalizeTargetMode(targetMode) : null;
+        if (normTm != null) {
+            sb.append("target_mode=").append(normTm).append('\n');
+            OutputMode parsed = parseOutputMode(normTm);
+            if (parsed != null) {
+                sb.append("freq=").append(parsed.hz).append('\n');
+            }
+        } else if (isValidFreq(freq)) {
+            sb.append("freq=").append(freq.trim()).append('\n');
         }
         if (primary != null && isValidPrimary(primary)) {
             sb.append("primary=").append(primary).append('\n');
@@ -430,7 +691,7 @@ public final class StateStore {
     }
 
     public static String formatRes(String res) {
-        if (res == null || res.isEmpty()) return "2560×1440";
+        if (res == null || res.isEmpty()) return "";
         return res.replace('x', '×').replace('X', '×');
     }
 
@@ -439,7 +700,21 @@ public final class StateStore {
     }
 
     public static String monitorHz(DisplayState st) {
-        return (st.hz != null && !st.hz.isEmpty()) ? st.hz : st.freq;
+        if (st == null) return "";
+        if (st.hz != null && !st.hz.isEmpty()) return st.hz;
+        return (st.freq != null) ? st.freq : "";
+    }
+
+    public static String formatActiveResHz(DisplayState st) {
+        if (st == null) return "";
+        String r = formatRes(st.res);
+        String h = monitorHz(st);
+        if (!r.isEmpty() && !h.isEmpty()) {
+            return r + "@" + h + "Hz";
+        }
+        if (!r.isEmpty()) return r;
+        if (!h.isEmpty()) return h + "Hz";
+        return "";
     }
 
     public static String backendBadgeLabel(String backend) {
@@ -469,7 +744,8 @@ public final class StateStore {
         if (MODE_DISABLED.equals(st.mode)) {
             return nm + " · 视频输出已关闭";
         }
-        String base = nm + " · " + formatRes(st.res) + "@" + monitorHz(st) + "Hz";
+        String spec = formatActiveResHz(st);
+        String base = spec.isEmpty() ? nm : (nm + " · " + spec);
         if (isExternalPrimaryEffective(st)) {
             return base + " · 主屏：外接";
         }
@@ -488,7 +764,10 @@ public final class StateStore {
         if (isExternalPrimaryEffective(st)) {
             modeStr += "（外接为主屏）";
         }
-        return modeStr + " · " + nm + " · " + formatRes(st.res) + "@" + monitorHz(st) + "Hz";
+        String spec = formatActiveResHz(st);
+        return spec.isEmpty()
+                ? (modeStr + " · " + nm)
+                : (modeStr + " · " + nm + " · " + spec);
     }
 
     public static String modeLabel(String mode) {
