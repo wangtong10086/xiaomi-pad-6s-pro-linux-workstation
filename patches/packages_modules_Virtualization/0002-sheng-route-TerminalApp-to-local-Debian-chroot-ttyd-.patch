@@ -1,0 +1,67 @@
+From f022e7ab0280681077d9ddd9a8f96ee27802c1fb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 00:26:48 +0800
+Subject: [PATCH 02/17] sheng: route TerminalApp to local Debian chroot ttyd
+ daemon on missing KVM
+
+Change-Id: Ic49d862649ad60afd0b58f1b6e419d4acc8b5e0d
+---
+ .../virtualization/terminal/MainActivity.kt   |  5 +----
+ .../terminal/VmLauncherService.kt             | 20 +++++++++++++++++++
+ 2 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+index 29df58a..e007957 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+@@ -214,10 +214,7 @@ public class MainActivity :
+     }
+ 
+     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+-        if (Build.isDebuggable() && event.keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+-            if (event.action == KeyEvent.ACTION_UP) {
+-                ErrorActivity.start(this, Exception("Debug: KeyEvent.KEYCODE_UNKNOWN"))
+-            }
++        if (event.keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+             return true
+         }
+         return super.dispatchKeyEvent(event)
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt b/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
+index 02804b6..e445f90 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
+@@ -203,6 +203,19 @@ class VmLauncherService : Service() {
+ 
+     @WorkerThread
+     private fun doStart(displayInfo: DisplayInfo, diskSize: Long, resultReceiver: ResultReceiver) {
++        if (!File("/dev/kvm").exists()) {
++            Log.i(TAG, "No /dev/kvm found; connecting to local Debian chroot ttyd on 127.0.0.1:7681")
++            resultReceiver.send(RESULT_START, null)
++            val ipAddress = "127.0.0.1"
++            val port = 7681
++            val bundle = Bundle()
++            bundle.putString(KEY_TERMINAL_IPADDRESS, ipAddress)
++            bundle.putInt(KEY_TERMINAL_PORT, port)
++            resultReceiver.send(RESULT_TERMINAL_AVAIL, bundle)
++            startDebianServer(ipAddress)
++            return
++        }
++
+         val image = InstalledImage.getDefault(this)
+         val json = ConfigJson.from(this, image.configPath)
+         val configBuilder = json.toConfigBuilder(this)
+@@ -471,6 +484,13 @@ class VmLauncherService : Service() {
+ 
+     @WorkerThread
+     private fun doShutdown(resultReceiver: ResultReceiver?) {
++        if (runner == null) {
++            resultReceiver?.send(RESULT_SHUTTING_DOWN, null)
++            stopDebianServer()
++            resultReceiver?.send(RESULT_STOP, null)
++            stopSelf()
++            return
++        }
+         runner?.run {
+             // This prevents MainActivity from re-starting VmLauncherService to shut the VM down.
+             shutdownStarted.complete(null)

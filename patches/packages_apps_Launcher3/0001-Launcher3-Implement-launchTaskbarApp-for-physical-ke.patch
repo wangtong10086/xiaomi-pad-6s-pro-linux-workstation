@@ -1,0 +1,139 @@
+From 13bb7d4e266590157cbd09853e4eee7fc83d1cf5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 06:30:33 +0800
+Subject: [PATCH 1/4] Launcher3: Implement launchTaskbarApp for physical
+ keyboard Win+1..9 shortcuts
+
+Change-Id: I36c51f2548a0333c358275e2594818f620d5a58f
+---
+ .../taskbar/TaskbarActivityContext.java       |  7 +++
+ .../taskbar/TaskbarViewController.java        | 49 +++++++++++++++++++
+ .../quickstep/TouchInteractionService.java    | 13 +++++
+ 3 files changed, 69 insertions(+)
+
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
+index 3ff0bf3..da58b16 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
+@@ -2167,6 +2167,13 @@ public class TaskbarActivityContext extends BaseTaskbarContext {
+         mControllers.taskbarStashController.toggleTaskbarStash();
+     }
+ 
++    /** Launches the taskbar/dock app at the given index (0-based). */
++    public void launchTaskbarApp(int index) {
++        if (mControllers != null && mControllers.taskbarViewController != null) {
++            mControllers.taskbarViewController.launchTaskbarApp(index);
++        }
++    }
++
+     /**
+      * Plays the taskbar background alpha animation if one is not currently playing.
+      */
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
+index 224eb31..8318f12 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
+@@ -53,6 +53,7 @@ import android.animation.ObjectAnimator;
+ import android.animation.ValueAnimator;
+ import android.annotation.NonNull;
+ import android.graphics.Rect;
++import android.os.Looper;
+ import android.util.FloatProperty;
+ import android.util.Log;
+ import android.view.MotionEvent;
+@@ -78,6 +79,8 @@ import com.android.launcher3.anim.PendingAnimation;
+ import com.android.launcher3.anim.RevealOutlineAnimation;
+ import com.android.launcher3.anim.RoundedRectRevealOutlineProvider;
+ import com.android.launcher3.apppairs.AppPairIcon;
++import com.android.launcher3.folder.FolderIcon;
++import com.android.launcher3.util.Executors;
+ import com.android.launcher3.config.FeatureFlags;
+ import com.android.launcher3.deviceprofile.TaskbarProfile;
+ import com.android.launcher3.model.ModelWriter;
+@@ -103,8 +106,10 @@ import com.android.systemui.shared.recents.model.Task;
+ import com.android.wm.shell.shared.bubbles.BubbleBarLocation;
+ 
+ import java.io.PrintWriter;
++import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.HashSet;
++import java.util.List;
+ import java.util.Set;
+ import java.util.function.Predicate;
+ 
+@@ -501,6 +506,50 @@ public class TaskbarViewController implements TaskbarControllers.LoggableTaskbar
+         return mTaskbarView.getAllAppsButtonContainer();
+     }
+ 
++    /**
++     * Launches the taskbar/dock application at the specified 0-based index.
++     * Invoked for physical keyboard shortcuts Win + 1..9.
++     *
++     * @param index 0-based dock index (0 for Win+1, ..., 8 for Win+9)
++     */
++    public void launchTaskbarApp(int index) {
++        if (index < 0) {
++            Log.w(TAG, "launchTaskbarApp: negative index " + index + " ignored");
++            return;
++        }
++
++        Runnable task = () -> {
++            View[] iconViews = getIconViews();
++            if (iconViews == null || iconViews.length == 0) {
++                Log.w(TAG, "launchTaskbarApp: taskbar icon views array is empty");
++                return;
++            }
++
++            List<View> launchableApps = new ArrayList<>();
++            for (View view : iconViews) {
++                if (view == null) continue;
++                // Exclude All Apps container, Divider container, and any non-launchable view
++                if (view instanceof BubbleTextView || view instanceof FolderIcon || view instanceof AppPairIcon) {
++                    launchableApps.add(view);
++                }
++            }
++
++            if (index < launchableApps.size()) {
++                View targetAppView = launchableApps.get(index);
++                targetAppView.performClick();
++            } else {
++                Log.d(TAG, "launchTaskbarApp: index " + index + " exceeds dock apps count "
++                        + launchableApps.size() + "; ignoring gracefully");
++            }
++        };
++
++        if (Looper.myLooper() == Looper.getMainLooper()) {
++            task.run();
++        } else {
++            Executors.MAIN_EXECUTOR.execute(task);
++        }
++    }
++
+     public AnimatedFloat getTaskbarIconScaleForStash() {
+         return mTaskbarIconScaleForStash;
+     }
+diff --git a/quickstep/src/com/android/quickstep/TouchInteractionService.java b/quickstep/src/com/android/quickstep/TouchInteractionService.java
+index 1cebd81..07e504c 100644
+--- a/quickstep/src/com/android/quickstep/TouchInteractionService.java
++++ b/quickstep/src/com/android/quickstep/TouchInteractionService.java
+@@ -235,6 +235,19 @@ public class TouchInteractionService extends Service {
+             }));
+         }
+ 
++        @BinderThread
++        @Override
++        public void launchTaskbarApp(int index) {
++            MAIN_EXECUTOR.execute(() -> executeForTouchInteractionService(tis -> {
++                TaskbarActivityContext activityContext =
++                        tis.mTaskbarManager.getCurrentActivityContext();
++
++                if (activityContext != null) {
++                    activityContext.launchTaskbarApp(index);
++                }
++            }));
++        }
++
+         @BinderThread
+         public void onOverviewToggle() {
+             TestLogging.recordEvent(TestProtocol.SEQUENCE_MAIN, "onOverviewToggle");

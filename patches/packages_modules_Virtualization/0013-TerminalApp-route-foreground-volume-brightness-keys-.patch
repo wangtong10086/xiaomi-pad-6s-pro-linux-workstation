@@ -1,0 +1,302 @@
+From 1d79000530c9c92985b7612c47c545e49ebe71a6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:40:33 +0800
+Subject: [PATCH 13/17] TerminalApp: route foreground volume/brightness keys to
+ KDE OSD and report active displayId
+
+- Pass active displayId in set_linux_foreground RPC and re-sync on DisplayActivity display/configuration changes so sysctrl_helper & KDE ScreenBrightness target the active display (Display 0 built-in LCD vs external display).
+- Intercept KEYCODE_VOLUME_{UP,DOWN,MUTE} and KEYCODE_BRIGHTNESS_{UP,DOWN} in DisplaySurfaceView (onKeyPreIme/dispatchKeyEvent/sendKeyEvent) and DisplayActivity while Linux Desktop is foreground, routing directly to sysctrl_helper + KDE native OSD without triggering Android VolumeDialog/BrightnessDialog.
+
+Change-Id: Iabaa6357332cd3a541fd030a537f14f034c52582
+---
+ .../terminal/DisplayActivity.kt               | 92 ++++++++++++++++++-
+ .../terminal/DisplaySurfaceView.kt            | 20 ++--
+ 2 files changed, 101 insertions(+), 11 deletions(-)
+
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+index d4a46da..6e468fa 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+@@ -134,7 +134,9 @@ class DisplayActivity : BaseActivity() {
+     private var switchingToAndroid = false
+     private var lastAppliedWmTitle: String? = null
+     private var lastReportedLinuxForeground: Boolean? = null
++    private var lastReportedLinuxDisplayId: Int? = null
+     private val consumedLocalHotkeyKeys = HashSet<Int>()
++    private val interceptedLinuxOsdKeys = HashSet<Int>()
+ 
+     private val mainHandler = Handler(Looper.getMainLooper())
+     private val hideBannerRunnable = Runnable { lockStatusBanner.visibility = View.GONE }
+@@ -158,6 +160,9 @@ class DisplayActivity : BaseActivity() {
+                 if (displayId == currentDisplayId) {
+                     applySystemBarVisibility()
+                     localHwcClient?.refreshDisplayConfig()
++                    if (isActivityResumed && windowHasFocus && !switchingToAndroid && !isInPictureInPictureMode && !isStoppingLinux) {
++                        notifyLinuxForeground(true)
++                    }
+                 }
+             }
+         }
+@@ -257,6 +262,9 @@ class DisplayActivity : BaseActivity() {
+         updateSoftInputPolicy()
+         localHwcClient?.refreshDisplayConfig()
+         updateDisplayRefreshRateLock()
++        if (!switchingToAndroid && !isInPictureInPictureMode && !isStoppingLinux) {
++            notifyLinuxForeground(true)
++        }
+     }
+ 
+     override fun onResume() {
+@@ -306,6 +314,9 @@ class DisplayActivity : BaseActivity() {
+         localHwcClient?.refreshDisplayConfig()
+         syncWindowTitle()
+         applyPointerSuppression()
++        if (isActivityResumed && windowHasFocus && !switchingToAndroid && !isInPictureInPictureMode && !isStoppingLinux) {
++            notifyLinuxForeground(true)
++        }
+     }
+ 
+     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+@@ -324,6 +335,9 @@ class DisplayActivity : BaseActivity() {
+         localHwcClient?.refreshDisplayConfig()
+         syncWindowTitle()
+         applyPointerSuppression()
++        if (isActivityResumed && windowHasFocus && !switchingToAndroid && !isInPictureInPictureMode && !isStoppingLinux) {
++            notifyLinuxForeground(true)
++        }
+     }
+ 
+     override fun onPause() {
+@@ -395,10 +409,56 @@ class DisplayActivity : BaseActivity() {
+         return dev == null || dev.isVirtual
+     }
+ 
++    private fun isLinuxOsdControlKey(keyCode: Int): Boolean =
++        when (keyCode) {
++            KeyEvent.KEYCODE_VOLUME_UP,
++            KeyEvent.KEYCODE_VOLUME_DOWN,
++            KeyEvent.KEYCODE_VOLUME_MUTE,
++            KeyEvent.KEYCODE_BRIGHTNESS_UP,
++            KeyEvent.KEYCODE_BRIGHTNESS_DOWN -> true
++            else -> false
++        }
++
++    private fun handleLinuxVolumeBrightnessKey(event: KeyEvent): Boolean {
++        if (debianVm != null || isInPictureInPictureMode || switchingToAndroid || isStoppingLinux) {
++            return false
++        }
++        val keyCode = event.keyCode
++        if (!isLinuxOsdControlKey(keyCode)) {
++            return false
++        }
++        val anyMod =
++            event.isCtrlPressed ||
++                event.isAltPressed ||
++                event.isMetaPressed ||
++                event.isShiftPressed
++        if (event.action == KeyEvent.ACTION_DOWN) {
++            if (anyMod) {
++                return false
++            }
++            interceptedLinuxOsdKeys.add(keyCode)
++            localHwcClient?.sendKeyEvent(event)
++            localDisplayClient?.sendKeyEvent(event)
++            return true
++        }
++        if (event.action == KeyEvent.ACTION_UP) {
++            val wasIntercepted = interceptedLinuxOsdKeys.remove(keyCode)
++            if (wasIntercepted || !anyMod) {
++                localHwcClient?.sendKeyEvent(event)
++                localDisplayClient?.sendKeyEvent(event)
++                return true
++            }
++        }
++        return false
++    }
++
+     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+         if (handleLocalHotkey(event)) {
+             return true
+         }
++        if (handleLinuxVolumeBrightnessKey(event)) {
++            return true
++        }
+         if (
+             event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                 event.scanCode == 1 ||
+@@ -439,6 +499,7 @@ class DisplayActivity : BaseActivity() {
+     }
+ 
+     private fun releaseAllLinuxKeys() {
++        interceptedLinuxOsdKeys.clear()
+         localHwcClient?.releaseAllKeys()
+         localDisplayClient?.releaseAllKeys()
+     }
+@@ -457,6 +518,7 @@ class DisplayActivity : BaseActivity() {
+         val useHwc = forceHwc || displaySockExists
+         (mainView.layoutParams as ConstraintLayout.LayoutParams).dimensionRatio = null
+         mainView.onLocalHotkey = { event -> handleLocalHotkey(event) }
++        mainView.onLinuxOsdKey = { event -> handleLinuxVolumeBrightnessKey(event) }
+         if (useHwc) {
+             val hwcClient =
+                 LocalLinuxHwcClient(
+@@ -540,6 +602,7 @@ class DisplayActivity : BaseActivity() {
+         (mainView.layoutParams as ConstraintLayout.LayoutParams).dimensionRatio =
+             ratio.toFloat().toString()
+         mainView.onLocalHotkey = { event -> handleLocalHotkey(event) }
++        mainView.onLinuxOsdKey = { event -> handleLinuxVolumeBrightnessKey(event) }
+         mainView.shortcutLockActive = isShortcutLocked
+         mainView.post {
+             val sourceRectHint = Rect()
+@@ -601,10 +664,21 @@ class DisplayActivity : BaseActivity() {
+         applyPointerSuppression()
+     }
+ 
++    private fun currentActiveDisplayId(): Int =
++        display?.displayId ?: window?.decorView?.display?.displayId ?: Display.DEFAULT_DISPLAY
++
+     private fun notifyLinuxForeground(foreground: Boolean, force: Boolean = false) {
+         if (debianVm != null || rpcExecutor.isShutdown) return
+-        if (!force && lastReportedLinuxForeground == foreground) return
++        val activeDisplayId = if (foreground) currentActiveDisplayId() else -1
++        if (
++            !force &&
++                lastReportedLinuxForeground == foreground &&
++                lastReportedLinuxDisplayId == activeDisplayId
++        ) {
++            return
++        }
+         lastReportedLinuxForeground = foreground
++        lastReportedLinuxDisplayId = activeDisplayId
+         val appCtx = applicationContext
+         rpcExecutor.execute {
+             val sockFile = File(appCtx.filesDir, "ipc/sysctrl_app.sock")
+@@ -618,11 +692,15 @@ class DisplayActivity : BaseActivity() {
+                         )
+                     )
+                     sock.soTimeout = 400
++                    val params =
++                        JSONObject()
++                            .put("foreground", foreground)
++                            .put("displayId", activeDisplayId)
+                     val req =
+                         JSONObject()
+                             .put("id", 1)
+                             .put("method", "set_linux_foreground")
+-                            .put("params", JSONObject().put("foreground", foreground))
++                            .put("params", params)
+                             .put("quiet", true)
+                             .toString() + "\n"
+                     val out = sock.outputStream
+@@ -632,7 +710,7 @@ class DisplayActivity : BaseActivity() {
+                     sock.inputStream.read()
+                 }
+             } catch (_: Exception) {
+-                // Best-effort scheduler boost hint; ignore if helper is restarting or older.
++                // Best-effort scheduler/OSD hint; ignore if helper is restarting or older.
+             }
+         }
+     }
+@@ -1014,6 +1092,7 @@ class DisplayActivity : BaseActivity() {
+         localDisplayClient?.setInPictureInPicture(isInPictureInPictureMode)
+         if (isInPictureInPictureMode) {
+             releaseAllLinuxKeys()
++            notifyLinuxForeground(false)
+             setToolbarVisible(false)
+             hideLockStatusBanner()
+             mainView.shortcutLockActive = false
+@@ -1031,6 +1110,9 @@ class DisplayActivity : BaseActivity() {
+             }
+             syncWindowTitle()
+             applyPointerSuppression()
++            if (isActivityResumed && !switchingToAndroid && !isStoppingLinux) {
++                notifyLinuxForeground(true)
++            }
+         }
+     }
+ 
+@@ -1533,6 +1615,7 @@ class DisplayActivity : BaseActivity() {
+         updateDisplayRefreshRateLock()
+         if (!hasFocus) {
+             releaseAllLinuxKeys()
++            notifyLinuxForeground(false)
+             syncWindowTitle()
+             applyPointerSuppression()
+             return
+@@ -1546,7 +1629,8 @@ class DisplayActivity : BaseActivity() {
+         syncWindowTitle()
+         applyPointerSuppression()
+         localHwcClient?.refreshDisplayConfig()
+-        if (!isInPictureInPictureMode) {
++        if (!isInPictureInPictureMode && !switchingToAndroid && !isStoppingLinux) {
++            notifyLinuxForeground(true)
+             syncAndroidClipboardToLinux()
+         }
+     }
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+index d7702a1..e1c0489 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+@@ -48,6 +48,7 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+                 }
+         }
+     var onLocalHotkey: ((KeyEvent) -> Boolean)? = null
++    var onLinuxOsdKey: ((KeyEvent) -> Boolean)? = null
+ 
+     init {
+         setFocusable(true)
+@@ -106,6 +107,9 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         if (onLocalHotkey?.invoke(event) == true) {
+             return true
+         }
++        if (onLinuxOsdKey?.invoke(event) == true) {
++            return true
++        }
+         if (isAndroidPassthroughKey(event)) {
+             return super.onKeyPreIme(keyCode, event)
+         }
+@@ -125,6 +129,9 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+     }
+ 
+     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
++        if (onLinuxOsdKey?.invoke(event) == true) {
++            return true
++        }
+         if (isAndroidPassthroughKey(event)) {
+             return super.dispatchKeyEvent(event)
+         }
+@@ -149,11 +156,6 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+             KeyEvent.KEYCODE_SLEEP,
+             KeyEvent.KEYCODE_WAKEUP,
+             KeyEvent.KEYCODE_HEADSETHOOK -> true
+-            KeyEvent.KEYCODE_VOLUME_UP,
+-            KeyEvent.KEYCODE_VOLUME_DOWN,
+-            KeyEvent.KEYCODE_VOLUME_MUTE,
+-            KeyEvent.KEYCODE_BRIGHTNESS_DOWN,
+-            KeyEvent.KEYCODE_BRIGHTNESS_UP,
+             KeyEvent.KEYCODE_MUTE,
+             KeyEvent.KEYCODE_MEDIA_PLAY,
+             KeyEvent.KEYCODE_MEDIA_PAUSE,
+@@ -163,8 +165,9 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+             KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+             KeyEvent.KEYCODE_MEDIA_REWIND,
+             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+-                // Only pass media/volume/brightness keys to Android when unmodified;
+-                // modified chords (e.g. Alt+F4/Ctrl+F9 on Xiaomi/Apple-HID keyboards)
++                // Only pass mic-mute/media transport keys to Android when unmodified;
++                // volume & brightness keys are handled inside Linux (KDE native OSD),
++                // and modified chords (e.g. Alt+F4/Ctrl+F9 on Xiaomi/Apple-HID keyboards)
+                 // must reach LocalLinuxHwcClient for F1..F12 chord translation.
+                 !event.isCtrlPressed &&
+                     !event.isAltPressed &&
+@@ -298,6 +301,9 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+             if (onLocalHotkey?.invoke(event) == true) {
+                 return true
+             }
++            if (onLinuxOsdKey?.invoke(event) == true) {
++                return true
++            }
+             if (isNativeInputGrabActive() && !isSoftImeKeyEvent(event)) {
+                 if (event.action == KeyEvent.ACTION_UP) {
+                     hwcClient?.releaseTrackedKeyEvent(event)

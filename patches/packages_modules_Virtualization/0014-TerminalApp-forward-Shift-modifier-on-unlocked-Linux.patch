@@ -1,0 +1,72 @@
+From 5d09dd9f6e73dcb09c945be8eae68a5479e77110 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 08:25:09 +0800
+Subject: [PATCH 14/17] TerminalApp: forward Shift modifier on unlocked Linux
+ volume/brightness keys for 1% fine step
+
+Forward Shift modifier state in DisplayActivity and LocalLinuxHwcClient for unlocked Linux volume and brightness key routing so Shift+Volume/Brightness adjusts in 1% fine steps via KDE OSD/PipeWire.
+
+Change-Id: I2dc676196795e06fad3fd73825c328146f2e94d2
+---
+ .../virtualization/terminal/DisplayActivity.kt  | 17 ++++++++++++-----
+ .../terminal/LocalLinuxHwcClient.kt             |  8 +++++++-
+ 2 files changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+index 6e468fa..4fb4fd1 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+@@ -427,13 +427,20 @@ class DisplayActivity : BaseActivity() {
+         if (!isLinuxOsdControlKey(keyCode)) {
+             return false
+         }
+-        val anyMod =
++        val nonShiftMod =
+             event.isCtrlPressed ||
+                 event.isAltPressed ||
+-                event.isMetaPressed ||
+-                event.isShiftPressed
++                event.isMetaPressed
++        val shiftOnlyFine =
++            event.isShiftPressed &&
++                !nonShiftMod &&
++                (keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
++                    keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
++                    keyCode == KeyEvent.KEYCODE_BRIGHTNESS_UP ||
++                    keyCode == KeyEvent.KEYCODE_BRIGHTNESS_DOWN)
++        val blockMod = nonShiftMod || (event.isShiftPressed && !shiftOnlyFine)
+         if (event.action == KeyEvent.ACTION_DOWN) {
+-            if (anyMod) {
++            if (blockMod) {
+                 return false
+             }
+             interceptedLinuxOsdKeys.add(keyCode)
+@@ -443,7 +450,7 @@ class DisplayActivity : BaseActivity() {
+         }
+         if (event.action == KeyEvent.ACTION_UP) {
+             val wasIntercepted = interceptedLinuxOsdKeys.remove(keyCode)
+-            if (wasIntercepted || !anyMod) {
++            if (wasIntercepted || !blockMod) {
+                 localHwcClient?.sendKeyEvent(event)
+                 localDisplayClient?.sendKeyEvent(event)
+                 return true
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+index bbeeb1b..9c5203e 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+@@ -581,7 +581,13 @@ class LocalLinuxHwcClient(
+                         event.isAltPressed ||
+                         event.isMetaPressed ||
+                         event.isShiftPressed
+-                if (anyMod && (isXiaomiKbd || isAppleHid)) {
++                val shiftOnlyOsdFine =
++                    event.isShiftPressed &&
++                        !event.isCtrlPressed &&
++                        !event.isAltPressed &&
++                        !event.isMetaPressed &&
++                        (rawScan == 224 || rawScan == 225 || rawScan == 114 || rawScan == 115)
++                if (anyMod && !shiftOnlyOsdFine && (isXiaomiKbd || isAppleHid)) {
+                     val fCode = translateActionScanCodeToFRow(rawScan, isXiaomiKbd, isAppleHid)
+                     if (fCode > 0) {
+                         return fCode

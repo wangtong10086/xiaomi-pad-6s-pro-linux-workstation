@@ -1,0 +1,33 @@
+#
+# Copyright (C) 2026 The LineageOS Project
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+
+on post-fs-data
+    # Synchronously preseed Magisk modules & environment before Zygote starts
+    exec_start preseed_magisk
+
+service preseed_magisk /system/bin/preseed_magisk_modules.sh
+    user root
+    group root
+    seclabel u:r:su:s0
+    oneshot
+    disabled
+
+service sheng_boot /system/bin/sh /data/adb/service.d/99-sheng-boot.sh
+    user root
+    group root
+    seclabel u:r:su:s0
+    oneshot
+    disabled
+
+service ttyd_daemon /system/bin/sh /system/bin/start_ttyd.sh
+    user root
+    group root
+    seclabel u:r:su:s0
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start sheng_boot

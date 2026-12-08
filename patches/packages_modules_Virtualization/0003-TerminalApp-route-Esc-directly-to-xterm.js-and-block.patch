@@ -1,0 +1,272 @@
+From 009a2f6b36618cc0665c54bb95e2880392f7f432 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 22:46:11 +0800
+Subject: [PATCH 03/17] TerminalApp: route Esc directly to xterm.js and block
+ Esc/Back exit in MainActivity
+
+Change-Id: I74b7fcd64cb45a2c54a1091b74f442b76fde715a
+---
+ android/TerminalApp/AndroidManifest.xml       |  1 +
+ .../virtualization/terminal/MainActivity.kt   | 79 +++++++++++++++++++
+ .../terminal/ModifierKeysController.kt        | 10 ++-
+ .../terminal/TerminalTabFragment.kt           |  4 +
+ .../virtualization/terminal/TerminalView.kt   | 60 ++++++++++++++
+ 5 files changed, 151 insertions(+), 3 deletions(-)
+
+diff --git a/android/TerminalApp/AndroidManifest.xml b/android/TerminalApp/AndroidManifest.xml
+index 700e815..45a8aa6 100644
+--- a/android/TerminalApp/AndroidManifest.xml
++++ b/android/TerminalApp/AndroidManifest.xml
+@@ -43,6 +43,7 @@
+         android:enabled="true"
+         android:name=".Application">
+         <activity android:name=".MainActivity"
++                  android:enableOnBackInvokedCallback="false"
+                   android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|uiMode|screenLayout|smallestScreenSize|fontScale|density"
+                   android:exported="true">
+             <intent-filter>
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+index e007957..7918793 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+@@ -30,6 +30,7 @@ import android.os.Build
+ import android.os.Bundle
+ import android.os.ConditionVariable
+ import android.os.Environment
++import android.os.SystemClock
+ import android.os.SystemProperties
+ import android.provider.Settings
+ import android.util.DisplayMetrics
+@@ -42,6 +43,9 @@ import android.view.accessibility.AccessibilityManager
+ import android.widget.Button
+ import android.widget.HorizontalScrollView
+ import android.widget.RelativeLayout
++import android.window.OnBackInvokedCallback
++import android.window.OnBackInvokedDispatcher
++import androidx.activity.OnBackPressedCallback
+ import androidx.activity.result.ActivityResult
+ import androidx.activity.result.ActivityResultCallback
+ import androidx.activity.result.ActivityResultLauncher
+@@ -80,11 +84,52 @@ public class MainActivity :
+     private val terminalInfo = CompletableFuture<TerminalInfo>()
+     private val terminalViewModel: TerminalViewModel by viewModels()
+     private var isVmRunning = false
++    private var lastEscapeSentUptimeMs: Long = 0L
++
++    fun recordEscapeSent() {
++        lastEscapeSentUptimeMs = SystemClock.uptimeMillis()
++    }
++
++    fun findActiveTerminalView(): TerminalView? {
++        (currentFocus as? TerminalView)?.let { return it }
++        if (::modifierKeysController.isInitialized) {
++            modifierKeysController.activeTerminalView?.let { return it }
++        }
++        for (fragment in terminalViewModel.terminalTabFragments) {
++            if (fragment.isResumed) {
++                fragment.getTerminalViewOrNull()?.let { return it }
++            }
++        }
++        return findViewById<TerminalView>(R.id.webview)
++    }
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         lockOrientationIfNecessary()
+ 
++        onBackPressedDispatcher.addCallback(
++            this,
++            object : OnBackPressedCallback(true) {
++                override fun handleOnBackPressed() {
++                    Log.i(TAG, "MainActivity.handleOnBackPressed() intercepted")
++                    if (SystemClock.uptimeMillis() - lastEscapeSentUptimeMs > 200L) {
++                        recordEscapeSent()
++                        findActiveTerminalView()?.sendEscapeKey()
++                    }
++                }
++            },
++        )
++        onBackInvokedDispatcher.registerOnBackInvokedCallback(
++            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
++            OnBackInvokedCallback {
++                Log.i(TAG, "MainActivity.onBackInvoked() intercepted")
++                if (SystemClock.uptimeMillis() - lastEscapeSentUptimeMs > 200L) {
++                    recordEscapeSent()
++                    findActiveTerminalView()?.sendEscapeKey()
++                }
++            },
++        )
++
+         image = InstalledImage.getDefault(this)
+ 
+         val launchInstaller = installIfNecessary()
+@@ -213,10 +258,44 @@ public class MainActivity :
+         modifierKeysController.update()
+     }
+ 
++    @Deprecated("Deprecated in Java")
++    override fun onBackPressed() {
++        Log.i(TAG, "MainActivity.onBackPressed() intercepted")
++        if (SystemClock.uptimeMillis() - lastEscapeSentUptimeMs > 200L) {
++            recordEscapeSent()
++            findActiveTerminalView()?.sendEscapeKey()
++        }
++    }
++
+     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+         if (event.keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+             return true
+         }
++        if (
++            event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
++                event.keyCode == KeyEvent.KEYCODE_BACK ||
++                event.scanCode == 1 ||
++                event.scanCode == 158
++        ) {
++            Log.i(
++                TAG,
++                "MainActivity.dispatchKeyEvent: action=${event.action} keyCode=${event.keyCode} scanCode=${event.scanCode}",
++            )
++            if (event.action == KeyEvent.ACTION_DOWN) {
++                recordEscapeSent()
++                findActiveTerminalView()?.sendEscapeKey()
++            }
++            return true
++        }
++        if (event.action == KeyEvent.ACTION_DOWN) {
++            val tv = findActiveTerminalView()
++            if (tv != null) {
++                if (currentFocus !== tv) {
++                    tv.requestFocus()
++                }
++                tv.focusTerminal()
++            }
++        }
+         return super.dispatchKeyEvent(event)
+     }
+ 
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/ModifierKeysController.kt b/android/TerminalApp/java/com/android/virtualization/terminal/ModifierKeysController.kt
+index 7c3eb69..ea45d9a 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/ModifierKeysController.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/ModifierKeysController.kt
+@@ -26,7 +26,7 @@ class ModifierKeysController(val activity: MainActivity, val parent: ViewGroup)
+     private val window = activity.window
+     private val keysSingleLine: View
+     private val keysDoubleLine: View
+-    private var activeTerminalView: TerminalView? = null
++    internal var activeTerminalView: TerminalView? = null
+     private var keysInSingleLine: Boolean = false
+ 
+     init {
+@@ -74,8 +74,12 @@ class ModifierKeysController(val activity: MainActivity, val parent: ViewGroup)
+         val listener =
+             View.OnClickListener { v: View ->
+                 BTN_KEY_CODE_MAP[v.id]?.also { keyCode ->
+-                    activeTerminalView!!.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+-                    activeTerminalView!!.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
++                    if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
++                        activeTerminalView?.sendEscapeKey()
++                    } else {
++                        activeTerminalView!!.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
++                        activeTerminalView!!.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
++                    }
+                 }
+             }
+ 
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabFragment.kt b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabFragment.kt
+index e6d8293..720ea84 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabFragment.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabFragment.kt
+@@ -281,9 +281,13 @@ class TerminalTabFragment() : Fragment() {
+         certificates = arrayOf<X509Certificate>(pke.certificate as X509Certificate)
+     }
+ 
++    fun getTerminalViewOrNull(): TerminalView? =
++        if (::terminalView.isInitialized) terminalView else null
++
+     private fun updateFocus() {
+         if (terminalViewModel.selectedTabViewId == id) {
+             terminalView.requestFocus()
++            terminalView.focusTerminal()
+         }
+     }
+ 
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalView.kt b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalView.kt
+index 9910591..318a5f1 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalView.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalView.kt
+@@ -22,6 +22,7 @@ import android.text.InputType
+ import android.text.TextUtils
+ import android.util.AttributeSet
+ import android.util.Log
++import android.view.KeyEvent
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.accessibility.AccessibilityEvent
+@@ -81,6 +82,65 @@ class TerminalView(context: Context, attrs: AttributeSet?) :
+         this.evaluateJavascript(terminalClose, null)
+     }
+ 
++    fun sendEscapeKey() {
++        Log.i(TAG, "TerminalView.sendEscapeKey()")
++        this.evaluateJavascript(
++            "if (window.term) { window.term.focus(); window.term.input('\\x1b'); }",
++            null,
++        )
++    }
++
++    fun focusTerminal() {
++        this.evaluateJavascript(
++            "if (window.term && (!window.term.textarea || document.activeElement !== window.term.textarea)) { window.term.focus(); }",
++            null,
++        )
++    }
++
++    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
++        super.onWindowFocusChanged(hasWindowFocus)
++        if (hasWindowFocus) {
++            focusTerminal()
++        }
++    }
++
++    private fun isEscapeOrBackKey(event: KeyEvent): Boolean {
++        return event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
++            event.keyCode == KeyEvent.KEYCODE_BACK ||
++            event.scanCode == 1 ||
++            event.scanCode == 158
++    }
++
++    override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
++        if (isEscapeOrBackKey(event)) {
++            Log.i(
++                TAG,
++                "TerminalView.dispatchKeyEventPreIme: action=${event.action} keyCode=${event.keyCode} scanCode=${event.scanCode}",
++            )
++            if (event.action == KeyEvent.ACTION_DOWN) {
++                (context as? MainActivity)?.recordEscapeSent()
++                sendEscapeKey()
++            }
++            return true
++        }
++        return super.dispatchKeyEventPreIme(event)
++    }
++
++    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
++        if (isEscapeOrBackKey(event)) {
++            Log.i(
++                TAG,
++                "TerminalView.dispatchKeyEvent: action=${event.action} keyCode=${event.keyCode} scanCode=${event.scanCode}",
++            )
++            if (event.action == KeyEvent.ACTION_DOWN) {
++                (context as? MainActivity)?.recordEscapeSent()
++                sendEscapeKey()
++            }
++            return true
++        }
++        return super.dispatchKeyEvent(event)
++    }
++
+     override fun onAccessibilityStateChanged(enabled: Boolean) {
+         Log.d(TAG, "accessibility $enabled")
+         adjustToA11yStateChange()

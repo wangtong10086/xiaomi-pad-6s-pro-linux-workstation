@@ -1,0 +1,25 @@
+From 756fb2d67472d10c433b4d11b3468371402223cd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 00:10:50 +0800
+Subject: [PATCH] sepolicy: allow vmlauncher_app to find audioserver and
+ mediametrics services
+
+Change-Id: Ib9ab6eaef87720ce8b5ed0229e6456b35dc1afde
+---
+ private/vmlauncher_app.te | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/private/vmlauncher_app.te b/private/vmlauncher_app.te
+index bdfa5cc..306fdc1 100644
+--- a/private/vmlauncher_app.te
++++ b/private/vmlauncher_app.te
+@@ -9,6 +9,8 @@ allow vmlauncher_app system_api_service:service_manager find;
+ 
+ # TODO(b/402303887): Remove this when WebView doesn't requires camera access.
+ allow vmlauncher_app cameraserver_service:service_manager find;
++allow vmlauncher_app audioserver_service:service_manager find;
++allow vmlauncher_app mediametrics_service:service_manager find;
+ 
+ allow vmlauncher_app shell_data_file:dir search;
+ allow vmlauncher_app shell_data_file:file { read open write };

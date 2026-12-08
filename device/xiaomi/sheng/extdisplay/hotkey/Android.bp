@@ -1,0 +1,11 @@
+cc_binary {
+    name: "sheng-winp-hotkey",
+    srcs: ["sheng_winp_hotkey.c"],
+    cflags: [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    system_ext_specific: true,
+}

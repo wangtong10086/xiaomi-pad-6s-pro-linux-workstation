@@ -1,0 +1,101 @@
+From 85b4ea8a4f221935853ad51a746066267345b9c6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 02:08:20 +0800
+Subject: [PATCH 09/17] TerminalApp: hold FLAG_KEEP_SCREEN_ON while
+ DisplayActivity is foreground
+
+Change-Id: Ib1feae1bbd54915706fc37c7837781547f7bcc92
+---
+ .../terminal/DisplayActivity.kt               | 31 ++++++++++++++-----
+ 1 file changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+index 43f84f8..76e680c 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+@@ -97,7 +97,10 @@ class DisplayActivity : BaseActivity() {
+     private val mainHandler = Handler(Looper.getMainLooper())
+     private val hideBannerRunnable = Runnable { lockStatusBanner.visibility = View.GONE }
+     private val clearSuppressPipRunnable = Runnable { suppressPipOnUserLeave = false }
+-    private val clearSwitchingToAndroidRunnable = Runnable { switchingToAndroid = false }
++    private val clearSwitchingToAndroidRunnable = Runnable {
++        switchingToAndroid = false
++        updateDisplayRefreshRateLock()
++    }
+ 
+     private var clipboardManager: ClipboardManager? = null
+     private val primaryClipListener =
+@@ -157,6 +160,7 @@ class DisplayActivity : BaseActivity() {
+         }
+         startDisplayClient()
+         syncWindowTitle()
++        updateDisplayRefreshRateLock()
+     }
+ 
+     override fun onNewIntent(intent: Intent) {
+@@ -166,6 +170,7 @@ class DisplayActivity : BaseActivity() {
+         startDisplayClient()
+         handleSwitchIntent(intent, isNewIntent = true)
+         mainView.requestFocus()
++        updateDisplayRefreshRateLock()
+     }
+ 
+     override fun onResume() {
+@@ -480,6 +485,7 @@ class DisplayActivity : BaseActivity() {
+         showLockStatusBanner(locked = true)
+         mainView.requestFocus()
+         applyPointerSuppression()
++        updateDisplayRefreshRateLock()
+     }
+ 
+     private fun switchToAndroid() {
+@@ -701,8 +707,8 @@ class DisplayActivity : BaseActivity() {
+     private fun updateDisplayRefreshRateLock() {
+         if (isDestroyed) return
+         val currentWindow = window ?: return
+-        val lock144 =
+-            isActivityResumed && windowHasFocus && !isInPictureInPictureMode && !switchingToAndroid
++        val keepScreenOn = isActivityResumed && !isInPictureInPictureMode && !switchingToAndroid
++        val lock144 = keepScreenOn && windowHasFocus
+         val targetModeId: Int
+         val targetMinRate: Float
+         val targetMaxRate: Float
+@@ -716,16 +722,24 @@ class DisplayActivity : BaseActivity() {
+             targetMaxRate = 0f
+         }
+         val currentLp = currentWindow.attributes
+-        if (
+-            currentLp.preferredDisplayModeId == targetModeId &&
+-                currentLp.preferredMinDisplayRefreshRate == targetMinRate &&
+-                currentLp.preferredMaxDisplayRefreshRate == targetMaxRate
+-        ) {
++        val targetFlags =
++            if (keepScreenOn) {
++                currentLp.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
++            } else {
++                currentLp.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
++            }
++        val flagsChanged = currentLp.flags != targetFlags
++        val refreshChanged =
++            currentLp.preferredDisplayModeId != targetModeId ||
++                currentLp.preferredMinDisplayRefreshRate != targetMinRate ||
++                currentLp.preferredMaxDisplayRefreshRate != targetMaxRate
++        if (!flagsChanged && !refreshChanged) {
+             return
+         }
+         val updatedLp =
+             WindowManager.LayoutParams().apply {
+                 copyFrom(currentLp)
++                flags = targetFlags
+                 preferredDisplayModeId = targetModeId
+                 preferredMinDisplayRefreshRate = targetMinRate
+                 preferredMaxDisplayRefreshRate = targetMaxRate
+@@ -830,6 +844,7 @@ class DisplayActivity : BaseActivity() {
+                     makeFullscreen()
+                     mainView.requestFocus()
+                     applyPointerSuppression()
++                    updateDisplayRefreshRateLock()
+                     Toast.makeText(this, R.string.restart_desktop_success, Toast.LENGTH_SHORT)
+                         .show()
+                 } else {

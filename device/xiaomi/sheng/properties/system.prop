@@ -1,0 +1,22 @@
+# Xiaomi
+ro.product.mod_device=sheng_global
+
+# Fix art_exec dex2oat32 SIGABRT on hybrid stock vendor
+dalvik.vm.dex2oat64.enabled=true
+
+# Bluetooth profiles (hybrid stock vendor lacks Android 15/16 profile sysprops)
+bluetooth.auto_connect_profiles.enabled=true
+bluetooth.power.suspend.hid_wake_up.enabled=true
+bluetooth.profile.a2dp.source.enabled=true
+bluetooth.profile.asha.central.enabled=true
+bluetooth.profile.avrcp.target.enabled=true
+bluetooth.profile.bas.client.enabled=true
+bluetooth.profile.gatt.enabled=true
+bluetooth.profile.hap.client.enabled=true
+bluetooth.profile.hfp.ag.enabled=true
+bluetooth.profile.hid.device.enabled=true
+bluetooth.profile.hid.host.enabled=true
+bluetooth.profile.map.server.enabled=true
+bluetooth.profile.opp.enabled=true
+bluetooth.profile.pbap.server.enabled=true
+

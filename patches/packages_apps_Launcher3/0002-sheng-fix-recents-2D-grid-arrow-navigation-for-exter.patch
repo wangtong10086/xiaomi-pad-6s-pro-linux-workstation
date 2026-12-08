@@ -1,0 +1,113 @@
+From f250190c1931b77871bcc2f7ec069d421e0ef64b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 00:26:48 +0800
+Subject: [PATCH 2/4] sheng: fix recents 2D grid arrow navigation for external
+ keyboard
+
+Change-Id: I5a90d0d6f55bc05fd98f3f6987b27ffb0ecb91e8
+---
+ .../quickstep/TouchInteractionService.java    |  1 -
+ .../quickstep/util/TaskGridNavHelper.kt       | 25 +++++++++++--------
+ .../android/quickstep/views/RecentsView.java  |  9 ++++---
+ 3 files changed, 21 insertions(+), 14 deletions(-)
+
+diff --git a/quickstep/src/com/android/quickstep/TouchInteractionService.java b/quickstep/src/com/android/quickstep/TouchInteractionService.java
+index 07e504c..a12bd1c 100644
+--- a/quickstep/src/com/android/quickstep/TouchInteractionService.java
++++ b/quickstep/src/com/android/quickstep/TouchInteractionService.java
+@@ -236,7 +236,6 @@ public class TouchInteractionService extends Service {
+         }
+ 
+         @BinderThread
+-        @Override
+         public void launchTaskbarApp(int index) {
+             MAIN_EXECUTOR.execute(() -> executeForTouchInteractionService(tis -> {
+                 TaskbarActivityContext activityContext =
+diff --git a/quickstep/src/com/android/quickstep/util/TaskGridNavHelper.kt b/quickstep/src/com/android/quickstep/util/TaskGridNavHelper.kt
+index bf60b87..b384efc 100644
+--- a/quickstep/src/com/android/quickstep/util/TaskGridNavHelper.kt
++++ b/quickstep/src/com/android/quickstep/util/TaskGridNavHelper.kt
+@@ -22,7 +22,7 @@ import kotlin.math.max
+ /** Helper class for navigating RecentsView grid tasks via arrow keys and tab. */
+ class TaskGridNavHelper(
+     private val topIds: IntArray,
+-    bottomIds: IntArray,
++    private val bottomIds: IntArray,
+     largeTileIds: List<Int>,
+     hasAddDesktopButton: Boolean,
+ ) {
+@@ -58,33 +58,38 @@ class TaskGridNavHelper(
+         direction: TaskNavDirection,
+         cycle: Boolean,
+     ): Int {
++        val inOriginalTop = topIds.contains(currentPageTaskViewId)
++        val inOriginalBottom = bottomIds.contains(currentPageTaskViewId)
+         val inTop = topRowIds.contains(currentPageTaskViewId)
+         val inBottom = bottomRowIds.contains(currentPageTaskViewId)
+         if (!inTop && !inBottom) {
+             return currentPageTaskViewId
+         }
++        val isTopRow = if (inOriginalBottom && !inOriginalTop) false else inTop
+         val index =
+-            if (inTop) topRowIds.indexOf(currentPageTaskViewId)
++            if (isTopRow) topRowIds.indexOf(currentPageTaskViewId)
+             else bottomRowIds.indexOf(currentPageTaskViewId)
+         val maxSize = max(topRowIds.size, bottomRowIds.size)
+         val nextIndex = index + delta
+ 
+         return when (direction) {
+-            TaskNavDirection.UP,
++            TaskNavDirection.UP -> {
++                topRowIds[index.coerceIn(0, topRowIds.size - 1)]
++            }
+             TaskNavDirection.DOWN -> {
+-                if (inTop) bottomRowIds[index] else topRowIds[index]
++                bottomRowIds[index.coerceIn(0, bottomRowIds.size - 1)]
+             }
+             TaskNavDirection.LEFT -> {
+                 val boundedIndex =
+-                    if (cycle) nextIndex % maxSize else nextIndex.coerceAtMost(maxSize - 1)
+-                if (inTop) topRowIds[boundedIndex] else bottomRowIds[boundedIndex]
++                    if (cycle) ((nextIndex % maxSize) + maxSize) % maxSize
++                    else nextIndex.coerceIn(0, maxSize - 1)
++                if (isTopRow) topRowIds[boundedIndex] else bottomRowIds[boundedIndex]
+             }
+             TaskNavDirection.RIGHT -> {
+                 val boundedIndex =
+-                    if (cycle) (if (nextIndex < 0) maxSize - 1 else nextIndex)
+-                    else nextIndex.coerceAtLeast(0)
+-                val inOriginalTop = topIds.contains(currentPageTaskViewId)
+-                if (inOriginalTop) topRowIds[boundedIndex] else bottomRowIds[boundedIndex]
++                    if (cycle) ((nextIndex % maxSize) + maxSize) % maxSize
++                    else nextIndex.coerceIn(0, maxSize - 1)
++                if (isTopRow) topRowIds[boundedIndex] else bottomRowIds[boundedIndex]
+             }
+             TaskNavDirection.TAB -> {
+                 val boundedIndex =
+diff --git a/quickstep/src/com/android/quickstep/views/RecentsView.java b/quickstep/src/com/android/quickstep/views/RecentsView.java
+index 111c99b..3c0af16 100644
+--- a/quickstep/src/com/android/quickstep/views/RecentsView.java
++++ b/quickstep/src/com/android/quickstep/views/RecentsView.java
+@@ -4584,15 +4584,18 @@ public abstract class RecentsView<
+                 mAddDesktopButton != null);
+ 
+         // Get current page's task view ID.
+-        TaskView currentPageTaskView = getCurrentPageTaskView();
++        View focusedChild = getFocusedChild();
++        TaskView currentPageTaskView = (focusedChild instanceof TaskView)
++                ? (TaskView) focusedChild
++                : getCurrentPageTaskView();
+         int currentPageTaskViewId;
+         final int clearAllButtonIndex = indexOfChild(mClearAllButton);
+         final int addDesktopButtonIndex = indexOfChild(mAddDesktopButton);
+         if (currentPageTaskView != null) {
+             currentPageTaskViewId = currentPageTaskView.getTaskViewId();
+-        } else if (mCurrentPage == clearAllButtonIndex) {
++        } else if (focusedChild == mClearAllButton || mCurrentPage == clearAllButtonIndex) {
+             currentPageTaskViewId = TaskGridNavHelper.CLEAR_ALL_PLACEHOLDER_ID;
+-        } else if (mCurrentPage == addDesktopButtonIndex) {
++        } else if (focusedChild == mAddDesktopButton || mCurrentPage == addDesktopButtonIndex) {
+             currentPageTaskViewId = TaskGridNavHelper.ADD_DESK_PLACEHOLDER_ID;
+         } else {
+             return INVALID_PAGE;

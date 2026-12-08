@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Copyright (C) 2025-2026 The LineageOS Project
+    SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Flags which indicate light capabilities. Bit 3 (LIGHT_ID_BATTERY = 8) / Bit 64 is cleared:
+         191 = 0xBF (bit 64 omitted) -> Lights service completely disables battery charging LED logic -->
+    <integer name="config_deviceLightCapabilities">191</integer>
+
+    <!-- Default peak refresh rate: 144Hz for Xiaomi Pad 6S Pro display -->
+    <integer name="config_defaultPeakRefreshRate">144</integer>
+</resources>

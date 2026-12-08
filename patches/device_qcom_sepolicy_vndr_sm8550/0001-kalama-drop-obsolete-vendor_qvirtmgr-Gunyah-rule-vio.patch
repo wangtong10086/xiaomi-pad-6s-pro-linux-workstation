@@ -1,0 +1,26 @@
+From f9c9df3d5fa24d4d1b2922fa00a18dd8dbc4b7d2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 01:36:05 +0800
+Subject: [PATCH] kalama: drop obsolete vendor_qvirtmgr Gunyah rule violating
+ AVF neverallows
+
+Change-Id: I211f35e950c7a4bdffdc35708d96643c68469bc5
+---
+ generic/vendor/kalama/qvirtmgr.te | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/generic/vendor/kalama/qvirtmgr.te b/generic/vendor/kalama/qvirtmgr.te
+index 8b575bf..724af98 100644
+--- a/generic/vendor/kalama/qvirtmgr.te
++++ b/generic/vendor/kalama/qvirtmgr.te
+@@ -28,7 +28,8 @@
+ # Qvirtmgr Policies
+ allow vendor_qvirtmgr vendor_sysfs_guestvm:file rw_file_perms;
+ allow vendor_qvirtmgr vendor_virtio_chr_device:chr_file rw_file_perms;
+-allow vendor_qvirtmgr vendor_gunyah_chr_device:chr_file rw_file_perms;
++# vendor_qvirtmgr is coredomain; Gunyah is vm_manager_device_type owned by crosvm
++# allow vendor_qvirtmgr vendor_gunyah_chr_device:chr_file rw_file_perms;
+ allow vendor_qvirtmgr same_process_hal_file:file r_file_perms;
+ allow vendor_qvirtmgr mnt_product_file:file rw_file_perms;
+ allow vendor_qvirtmgr mnt_product_file:dir search;

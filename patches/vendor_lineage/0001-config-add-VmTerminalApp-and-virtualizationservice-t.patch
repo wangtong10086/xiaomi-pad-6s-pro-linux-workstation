@@ -1,0 +1,25 @@
+From 060c8959c90f72db895437c3cb6c58fe166a5839 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 01:36:05 +0800
+Subject: [PATCH] config: add VmTerminalApp and virtualizationservice to EPPE
+ allow list
+
+Change-Id: Icd8861e9c210efaa98ad8f51c946cdeb12c19c1e
+---
+ config/common.mk | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/config/common.mk b/config/common.mk
+index f927424..c653775 100644
+--- a/config/common.mk
++++ b/config/common.mk
+@@ -126,7 +126,7 @@ PRODUCT_RESTRICT_VENDOR_FILES := false
+ 
+ ifneq ($(TARGET_DISABLE_EPPE),true)
+ # Require all requested packages to exist
+-$(call enforce-product-packages-exist-internal,$(lastword $(_include_stack)),product_manifest.xml rild Calendar android.hidl.memory@1.0-impl.vendor vndk_apex_snapshot_package)
++$(call enforce-product-packages-exist-internal,$(lastword $(_include_stack)),product_manifest.xml rild Calendar android.hidl.memory@1.0-impl.vendor vndk_apex_snapshot_package VmTerminalApp virtualizationservice)
+ endif
+ 
+ # Bootanimation

@@ -1,0 +1,29 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_SHENG_kgsl_drm",
+        "type": "GLOBAL",
+        "library_path": "/usr/local/lib/libVkLayer_sheng_drm.so",
+        "api_version": "1.4.305",
+        "implementation_version": "1",
+        "description": "Sheng KGSL-to-DRM physical device property layer for Turnip/Zink",
+        "functions": {
+            "vkGetInstanceProcAddr": "sheng_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "sheng_GetDeviceProcAddr",
+            "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+        },
+        "enable_environment": {
+            "ENABLE_SHENG_DRM_LAYER": "1"
+        },
+        "disable_environment": {
+            "DISABLE_SHENG_DRM_LAYER": "1"
+        },
+        "device_extensions": [
+            {
+                "name": "VK_EXT_physical_device_drm",
+                "spec_version": "1",
+                "entrypoints": []
+            }
+        ]
+    }
+}

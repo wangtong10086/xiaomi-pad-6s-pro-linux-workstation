@@ -1,0 +1,974 @@
+From 0c92caf87ecd83c8a381a86d7dcdc1b70000b2c1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:24:23 +0800
+Subject: [PATCH 10/17] TerminalApp: add Linux shutdown, on-demand start, and
+ adaptive refresh
+
+- Add explicit Shut Down Linux buttons (DisplayActivity, MainActivity) and
+  wire notification Close action in local chroot mode to sysctrl stop_linux.
+- Auto-start Linux desktop / ttyd on demand when opened while stopped, and
+  auto-close DisplayActivity when shutdown is triggered inside KDE.
+- Unlock adaptive refresh rate in DisplayActivity and JNI SurfaceControl
+  frame-rate voting while preserving FLAG_KEEP_SCREEN_ON when foreground.
+
+Change-Id: I667d98b332d724814926951140a44030238c4904
+---
+ .../terminal/DisplayActivity.kt               | 248 ++++++++++++++++--
+ .../terminal/LocalLinuxHwcClient.kt           |  31 ++-
+ .../virtualization/terminal/MainActivity.kt   |  59 ++++-
+ .../terminal/VmLauncherService.kt             |  86 +++++-
+ android/TerminalApp/jni/linux_hwc_jni.cpp     |  13 +-
+ .../res/layout/activity_display.xml           |  34 ++-
+ .../res/layout/activity_headless.xml          |  13 +
+ .../TerminalApp/res/values-zh-rCN/strings.xml |  11 +
+ android/TerminalApp/res/values/strings.xml    |  22 ++
+ 9 files changed, 474 insertions(+), 43 deletions(-)
+
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+index 76e680c..c31f3a7 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+@@ -15,14 +15,19 @@
+  */
+ package com.android.virtualization.terminal
+ 
++import android.app.AlertDialog
+ import android.app.PictureInPictureParams
++import android.content.BroadcastReceiver
+ import android.content.ClipData
+ import android.content.ClipboardManager
++import android.content.Context
+ import android.content.Intent
++import android.content.IntentFilter
+ import android.content.pm.ActivityInfo
+ import android.content.res.Configuration
+ import android.graphics.Rect
+ import android.os.Bundle
++import android.os.FileObserver
+ import android.os.Handler
+ import android.os.Looper
+ import android.os.SystemClock
+@@ -69,8 +74,10 @@ class DisplayActivity : BaseActivity() {
+     private lateinit var modifierKeysContainer: ViewGroup
+     private lateinit var mouseLockButton: MaterialButton
+     private lateinit var restartDesktopButton: MaterialButton
++    private lateinit var stopLinuxButton: MaterialButton
+     private lateinit var shortcutLockButton: ImageButton
+     private lateinit var lockStatusBanner: TextView
++    private lateinit var linuxStartingOverlay: TextView
+     private lateinit var displayFlow: androidx.constraintlayout.helper.widget.Flow
+     private lateinit var displayProvider: DisplayProvider
+     private lateinit var pictureInPictureParams: PictureInPictureParams
+@@ -78,10 +85,31 @@ class DisplayActivity : BaseActivity() {
+     private var modifierKeysView: View? = null
+     private var manualPointerCapture = false
+     private var isRestartingDesktop = false
++    private var isStoppingLinux = false
++    private var isStartingLinux = false
+     private val rpcExecutor = Executors.newSingleThreadExecutor()
+     private var debianVm: VirtualMachine? = null
+     private var localDisplayClient: LocalLinuxDisplayClient? = null
+     private var localHwcClient: LocalLinuxHwcClient? = null
++    private var ipcFileObserver: FileObserver? = null
++    private val linuxStoppedReceiver =
++        object : BroadcastReceiver() {
++            override fun onReceive(context: Context?, intent: Intent?) {
++                if (isFinishing || isDestroyed) return
++                val selfInitiated = isStoppingLinux
++                isStoppingLinux = true
++                releaseAllLinuxKeys()
++                stopDisplayClient()
++                if (!selfInitiated) {
++                    Toast.makeText(
++                        this@DisplayActivity,
++                        R.string.stop_linux_success,
++                        Toast.LENGTH_SHORT,
++                    ).show()
++                }
++                finishAndRemoveTask()
++            }
++        }
+ 
+     private var isShortcutLocked = true
+     private var userExplicitlyUnlocked = false
+@@ -128,6 +156,11 @@ class DisplayActivity : BaseActivity() {
+ 
+         clipboardManager = getSystemService(ClipboardManager::class.java)
+         clipboardManager?.addPrimaryClipChangedListener(primaryClipListener)
++        registerReceiver(
++            linuxStoppedReceiver,
++            IntentFilter(VmLauncherService.ACTION_LINUX_STOPPED),
++            Context.RECEIVER_NOT_EXPORTED,
++        )
+ 
+         if (java.io.File("/dev/kvm").exists()) {
+             try {
+@@ -155,10 +188,17 @@ class DisplayActivity : BaseActivity() {
+             mainView.shortcutLockActive = true
+             updateShortcutLockButtonUi()
+         }
+-        if (debianVm == null) {
+-            VmLauncherService.ensureLocalAudio(this)
++        if (debianVm == null && !isStoppingLinux) {
++            startIpcObserver()
++            if (java.io.File(filesDir, "ipc/display.sock").exists()) {
++                VmLauncherService.ensureLocalAudio(this)
++                startDisplayClient()
++            } else if (!isStartingLinux && !isRestartingDesktop) {
++                startLinuxDesktopOnDemand()
++            }
++        } else {
++            startDisplayClient()
+         }
+-        startDisplayClient()
+         syncWindowTitle()
+         updateDisplayRefreshRateLock()
+     }
+@@ -167,7 +207,13 @@ class DisplayActivity : BaseActivity() {
+         super.onNewIntent(intent)
+         setIntent(intent)
+         switchingToAndroid = false
+-        startDisplayClient()
++        if (debianVm == null && !isStoppingLinux && !java.io.File(filesDir, "ipc/display.sock").exists()) {
++            if (!isStartingLinux && !isRestartingDesktop) {
++                startLinuxDesktopOnDemand()
++            }
++        } else {
++            startDisplayClient()
++        }
+         handleSwitchIntent(intent, isNewIntent = true)
+         mainView.requestFocus()
+         updateDisplayRefreshRateLock()
+@@ -177,7 +223,9 @@ class DisplayActivity : BaseActivity() {
+         super.onResume()
+         isActivityResumed = true
+         if (!switchingToAndroid) {
+-            startDisplayClient()
++            if (debianVm != null || java.io.File(filesDir, "ipc/display.sock").exists()) {
++                startDisplayClient()
++            }
+             if (isFullscreenMode && !isInPictureInPictureMode) {
+                 makeFullscreen()
+             }
+@@ -198,6 +246,7 @@ class DisplayActivity : BaseActivity() {
+         isActivityResumed = false
+         switchingToAndroid = false
+         updateDisplayRefreshRateLock()
++        stopIpcObserver()
+         releaseAllLinuxKeys()
+         stopDisplayClient()
+         super.onStop()
+@@ -207,6 +256,10 @@ class DisplayActivity : BaseActivity() {
+         mainHandler.removeCallbacks(hideBannerRunnable)
+         mainHandler.removeCallbacks(clearSuppressPipRunnable)
+         mainHandler.removeCallbacks(clearSwitchingToAndroidRunnable)
++        stopIpcObserver()
++        try {
++            unregisterReceiver(linuxStoppedReceiver)
++        } catch (_: IllegalArgumentException) {}
+         rpcExecutor.shutdown()
+         clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
+         window.decorView.removeOnAttachStateChangeListener(decorAttachListener)
+@@ -293,9 +346,10 @@ class DisplayActivity : BaseActivity() {
+         }
+     }
+ 
+-    private fun setupLocalDisplayAndInput(forceHwc: Boolean = false) {
++    private fun setupLocalDisplayAndInput(forceHwc: Boolean = true) {
+         cursorView.visibility = View.GONE
+-        val useHwc = forceHwc || java.io.File(filesDir, "ipc/display.sock").exists()
++        val displaySockExists = java.io.File(filesDir, "ipc/display.sock").exists()
++        val useHwc = forceHwc || displaySockExists
+         val width =
+             if (useHwc) LocalLinuxHwcClient.DEFAULT_WIDTH else LocalLinuxDisplayClient.DEFAULT_WIDTH
+         val height =
+@@ -317,6 +371,7 @@ class DisplayActivity : BaseActivity() {
+                     onHotkey = { hotkeyId -> handleNativeHwcHotkey(hotkeyId) },
+                     onConnected = {
+                         if (!isDestroyed) {
++                            linuxStartingOverlay.visibility = View.GONE
+                             syncWindowTitle()
+                             applyPointerSuppression()
+                             syncAndroidClipboardToLinux()
+@@ -329,7 +384,10 @@ class DisplayActivity : BaseActivity() {
+             hwcClient.setShortcutGrabEnabled(
+                 isShortcutLocked && windowHasFocus && !isInPictureInPictureMode
+             )
+-            hwcClient.start()
++            if (displaySockExists) {
++                hwcClient.start()
++                VmLauncherService.ensureLocalAudio(this)
++            }
+         } else {
+             val client =
+                 LocalLinuxDisplayClient(
+@@ -345,8 +403,8 @@ class DisplayActivity : BaseActivity() {
+             localDisplayClient = client
+             mainView.displayClient = client
+             client.start()
++            VmLauncherService.ensureLocalAudio(this)
+         }
+-        VmLauncherService.ensureLocalAudio(this)
+     }
+ 
+     private fun setupDisplayAndInput(vm: VirtualMachine) {
+@@ -403,8 +461,10 @@ class DisplayActivity : BaseActivity() {
+         modifierKeysContainer = findViewById(R.id.display_activity_modifier_keys_container)
+         mouseLockButton = findViewById(R.id.mouse_lock_button)
+         restartDesktopButton = findViewById(R.id.restart_desktop_button)
++        stopLinuxButton = findViewById(R.id.stop_linux_button)
+         shortcutLockButton = findViewById(R.id.shortcut_lock_button)
+         lockStatusBanner = findViewById(R.id.lock_status_banner)
++        linuxStartingOverlay = findViewById(R.id.linux_starting_overlay)
+         displayFlow = findViewById(R.id.display_flow)
+         applyPointerSuppression()
+     }
+@@ -551,6 +611,8 @@ class DisplayActivity : BaseActivity() {
+ 
+         restartDesktopButton.setOnClickListener { triggerRestartDesktop() }
+ 
++        stopLinuxButton.setOnClickListener { confirmStopLinux() }
++
+         shortcutLockButton.setOnClickListener { toggleShortcutLock(showBanner = true) }
+     }
+ 
+@@ -617,6 +679,7 @@ class DisplayActivity : BaseActivity() {
+         pipButton.visibility = vis
+         mouseLockButton.visibility = vis
+         restartDesktopButton.visibility = if (visible && debianVm == null) View.VISIBLE else View.GONE
++        stopLinuxButton.visibility = if (visible && debianVm == null) View.VISIBLE else View.GONE
+         shortcutLockButton.visibility = vis
+         if (!visible) {
+             modifierKeysView?.isVisible = false
+@@ -708,19 +771,11 @@ class DisplayActivity : BaseActivity() {
+         if (isDestroyed) return
+         val currentWindow = window ?: return
+         val keepScreenOn = isActivityResumed && !isInPictureInPictureMode && !switchingToAndroid
+-        val lock144 = keepScreenOn && windowHasFocus
+-        val targetModeId: Int
+-        val targetMinRate: Float
+-        val targetMaxRate: Float
+-        if (lock144) {
+-            targetModeId = find144HzDisplayMode()?.modeId ?: 0
+-            targetMinRate = 144f
+-            targetMaxRate = 144f
+-        } else {
+-            targetModeId = 0
+-            targetMinRate = 0f
+-            targetMaxRate = 0f
+-        }
++        // User Decision A2: adaptive refresh rate (no hard 144Hz window pin) while keeping
++        // FLAG_KEEP_SCREEN_ON whenever DisplayActivity is foreground (on both battery and AC).
++        val targetModeId = 0
++        val targetMinRate = 0f
++        val targetMaxRate = 0f
+         val currentLp = currentWindow.attributes
+         val targetFlags =
+             if (keepScreenOn) {
+@@ -816,10 +871,155 @@ class DisplayActivity : BaseActivity() {
+         }
+     }
+ 
++    private fun startIpcObserver() {
++        if (ipcFileObserver != null) return
++        val ipcDir = java.io.File(filesDir, "ipc")
++        if (!ipcDir.isDirectory) return
++        val observer =
++            object : FileObserver(ipcDir, DELETE or MOVED_FROM) {
++                override fun onEvent(event: Int, path: String?) {
++                    if (path == "display.sock") {
++                        mainHandler.post { handleDisplaySockDeleted() }
++                    }
++                }
++            }
++        observer.startWatching()
++        ipcFileObserver = observer
++    }
++
++    private fun stopIpcObserver() {
++        ipcFileObserver?.stopWatching()
++        ipcFileObserver = null
++    }
++
++    private fun handleDisplaySockDeleted() {
++        if (isDestroyed || isFinishing || isRestartingDesktop || isStoppingLinux || isStartingLinux) {
++            return
++        }
++        if (rpcExecutor.isShutdown) return
++        rpcExecutor.execute {
++            var status: org.json.JSONObject? = null
++            for (attempt in 0 until 4) {
++                if (isDestroyed || isFinishing || isStoppingLinux || isRestartingDesktop || isStartingLinux) {
++                    return@execute
++                }
++                val res = LocalLinuxHwcClient.getLinuxStatus(applicationContext)
++                if (res.isSuccess) {
++                    status = res.getOrNull()
++                    break
++                }
++                if (attempt < 3) {
++                    try {
++                        Thread.sleep(400L)
++                    } catch (_: InterruptedException) {
++                        return@execute
++                    }
++                }
++            }
++            val st = status ?: return@execute
++            val stopped = st.optBoolean("stopped", false) || st.optBoolean("stopping", false)
++            val running = st.optBoolean("running", false)
++            if (stopped && !running) {
++                runOnUiThread {
++                    if (isDestroyed || isFinishing || isStoppingLinux) return@runOnUiThread
++                    isStoppingLinux = true
++                    releaseAllLinuxKeys()
++                    stopDisplayClient()
++                    VmLauncherService.stopLocalAudio(this)
++                    VmLauncherService.broadcastLinuxStopped(applicationContext)
++                    Toast.makeText(this, R.string.stop_linux_success, Toast.LENGTH_SHORT).show()
++                    finishAndRemoveTask()
++                }
++            }
++        }
++    }
++
++    private fun startLinuxDesktopOnDemand() {
++        if (isStartingLinux || isStoppingLinux || debianVm != null || rpcExecutor.isShutdown) return
++        isStartingLinux = true
++        linuxStartingOverlay.setText(R.string.start_linux_in_progress)
++        linuxStartingOverlay.visibility = View.VISIBLE
++        rpcExecutor.execute {
++            val res = LocalLinuxHwcClient.startLinux(applicationContext)
++            runOnUiThread {
++                if (isDestroyed || isFinishing) return@runOnUiThread
++                isStartingLinux = false
++                if (res.isSuccess) {
++                    if (localHwcClient != null) {
++                        localHwcClient?.reconnect()
++                    } else {
++                        localDisplayClient?.stop()
++                        localDisplayClient?.destroy()
++                        localDisplayClient = null
++                        mainView.displayClient = null
++                        setupLocalDisplayAndInput(forceHwc = true)
++                        localHwcClient?.start()
++                    }
++                    VmLauncherService.ensureLocalAudio(this)
++                    syncWindowTitle()
++                    applyPointerSuppression()
++                    mainView.requestFocus()
++                    updateDisplayRefreshRateLock()
++                } else {
++                    val err = res.exceptionOrNull()?.message ?: "unknown error"
++                    linuxStartingOverlay.text = getString(R.string.start_linux_failed, err)
++                    Toast.makeText(
++                        this,
++                        getString(R.string.start_linux_failed, err),
++                        Toast.LENGTH_LONG,
++                    ).show()
++                }
++            }
++        }
++    }
++
++    private fun confirmStopLinux() {
++        if (isStoppingLinux || debianVm != null) return
++        AlertDialog.Builder(this)
++            .setTitle(R.string.stop_linux_confirm_title)
++            .setMessage(R.string.stop_linux_confirm_message)
++            .setPositiveButton(R.string.stop_linux_confirm_positive) { _, _ -> triggerStopLinux() }
++            .setNegativeButton(R.string.stop_linux_confirm_cancel, null)
++            .show()
++    }
++
++    private fun triggerStopLinux() {
++        if (isStoppingLinux || debianVm != null || rpcExecutor.isShutdown) return
++        isStoppingLinux = true
++        stopLinuxButton.isEnabled = false
++        restartDesktopButton.isEnabled = false
++        releaseAllLinuxKeys()
++        stopDisplayClient()
++        VmLauncherService.stopLocalAudio(this)
++        Toast.makeText(this, R.string.stop_linux_in_progress, Toast.LENGTH_SHORT).show()
++        rpcExecutor.execute {
++            val res = LocalLinuxHwcClient.stopLinux(applicationContext)
++            runOnUiThread {
++                if (isDestroyed) return@runOnUiThread
++                if (res.isSuccess) {
++                    VmLauncherService.broadcastLinuxStopped(applicationContext)
++                    Toast.makeText(this, R.string.stop_linux_success, Toast.LENGTH_SHORT).show()
++                    finishAndRemoveTask()
++                } else {
++                    isStoppingLinux = false
++                    stopLinuxButton.isEnabled = true
++                    restartDesktopButton.isEnabled = true
++                    val err = res.exceptionOrNull()?.message ?: "unknown error"
++                    Toast.makeText(
++                        this,
++                        getString(R.string.stop_linux_failed, err),
++                        Toast.LENGTH_LONG,
++                    ).show()
++                }
++            }
++        }
++    }
++
+     private fun triggerRestartDesktop() {
+-        if (isRestartingDesktop || debianVm != null) return
++        if (isRestartingDesktop || isStoppingLinux || debianVm != null) return
+         isRestartingDesktop = true
+         restartDesktopButton.isEnabled = false
++        stopLinuxButton.isEnabled = false
+         releaseAllLinuxKeys()
+         Toast.makeText(this, R.string.restart_desktop_in_progress, Toast.LENGTH_SHORT).show()
+         rpcExecutor.execute {
+@@ -828,6 +1028,7 @@ class DisplayActivity : BaseActivity() {
+                 if (isDestroyed) return@runOnUiThread
+                 isRestartingDesktop = false
+                 restartDesktopButton.isEnabled = true
++                stopLinuxButton.isEnabled = true
+                 if (res.isSuccess) {
+                     if (localHwcClient != null) {
+                         localHwcClient?.reconnect()
+@@ -839,6 +1040,7 @@ class DisplayActivity : BaseActivity() {
+                         setupLocalDisplayAndInput(forceHwc = true)
+                         localHwcClient?.start()
+                     }
++                    VmLauncherService.ensureLocalAudio(this)
+                     syncWindowTitle()
+                     setToolbarVisible(false)
+                     makeFullscreen()
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+index b85db63..bd6780a 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+@@ -695,7 +695,10 @@ class LocalLinuxHwcClient(
+         private const val BIT_SIDE = 1 shl 3
+         private const val BIT_EXTRA = 1 shl 4
+         private const val SYSCTRL_APP_SOCK = "ipc/sysctrl_app.sock"
+-        private const val RPC_TIMEOUT_MS = 25_000
++        private const val RPC_TIMEOUT_MS = 45_000
++        private const val STOP_RPC_TIMEOUT_MS = 30_000
++        private const val START_TTYD_RPC_TIMEOUT_MS = 15_000
++        private const val STATUS_RPC_TIMEOUT_MS = 8_000
+         private const val IME_RPC_TIMEOUT_MS = 2_500
+ 
+         private fun callSysctrlRpc(
+@@ -757,7 +760,31 @@ class LocalLinuxHwcClient(
+ 
+         fun restartDesktop(context: Context): Result<String> {
+             return callSysctrlRpc(context, "restart_desktop", null, RPC_TIMEOUT_MS).map {
+-                it?.optString("message", "").orEmpty()
++                it?.optString("output", it.optString("message", "")).orEmpty()
++            }
++        }
++
++        fun stopLinux(context: Context): Result<String> {
++            return callSysctrlRpc(context, "stop_linux", null, STOP_RPC_TIMEOUT_MS).map {
++                it?.optString("output", it.optString("message", "")).orEmpty()
++            }
++        }
++
++        fun startLinux(context: Context): Result<String> {
++            return callSysctrlRpc(context, "start_linux", null, RPC_TIMEOUT_MS).map {
++                it?.optString("output", it.optString("message", "")).orEmpty()
++            }
++        }
++
++        fun startTtyd(context: Context): Result<String> {
++            return callSysctrlRpc(context, "start_ttyd", null, START_TTYD_RPC_TIMEOUT_MS).map {
++                it?.optString("output", it.optString("message", "")).orEmpty()
++            }
++        }
++
++        fun getLinuxStatus(context: Context): Result<JSONObject> {
++            return callSysctrlRpc(context, "linux_status", null, STATUS_RPC_TIMEOUT_MS).map { res ->
++                res?.optJSONObject("status") ?: res ?: JSONObject()
+             }
+         }
+ 
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+index 550d586..320e685 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+@@ -15,11 +15,14 @@
+  */
+ package com.android.virtualization.terminal
+ 
++import android.app.AlertDialog
+ import android.app.ForegroundServiceStartNotAllowedException
+ import android.app.Notification
+ import android.app.PendingIntent
++import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
++import android.content.IntentFilter
+ import android.content.pm.ActivityInfo
+ import android.content.res.Configuration
+ import android.graphics.drawable.Icon
+@@ -92,10 +95,27 @@ public class MainActivity :
+     private var lastEscapeSentUptimeMs: Long = 0L
+     private lateinit var toggleKeyboardButton: Button
+     private lateinit var restartDesktopButton: Button
++    private lateinit var stopLinuxButton: Button
+     private var manualSoftImeEnabled = false
+     private var hardKeyboardImeAssistEnabled = false
+     private var isRestartingDesktop = false
++    private var isStoppingLinux = false
+     private val rpcExecutor: ExecutorService = Executors.newSingleThreadExecutor()
++    private val linuxStoppedReceiver =
++        object : BroadcastReceiver() {
++            override fun onReceive(context: Context?, intent: Intent?) {
++                if (isFinishing || isDestroyed) return
++                isVmRunning = false
++                if (!isStoppingLinux) {
++                    Toast.makeText(
++                        this@MainActivity,
++                        R.string.stop_linux_success,
++                        Toast.LENGTH_SHORT,
++                    ).show()
++                }
++                finishAndRemoveTask()
++            }
++        }
+ 
+     fun recordEscapeSent() {
+         lastEscapeSentUptimeMs = SystemClock.uptimeMillis()
+@@ -146,6 +166,11 @@ public class MainActivity :
+         val launchInstaller = installIfNecessary()
+ 
+         initializeUi()
++        registerReceiver(
++            linuxStoppedReceiver,
++            IntentFilter(VmLauncherService.ACTION_LINUX_STOPPED),
++            Context.RECEIVER_NOT_EXPORTED,
++        )
+ 
+         accessibilityManager =
+             getSystemService<AccessibilityManager>(AccessibilityManager::class.java)
+@@ -183,6 +208,7 @@ public class MainActivity :
+         tabScrollView = findViewById<HorizontalScrollView>(R.id.tab_scrollview)
+         toggleKeyboardButton = findViewById<Button>(R.id.toggle_keyboard_button)
+         restartDesktopButton = findViewById<Button>(R.id.restart_desktop_button)
++        stopLinuxButton = findViewById<Button>(R.id.stop_linux_button)
+         val modifierKeysContainerView =
+             findViewById<RelativeLayout>(R.id.modifier_keys_container) as ViewGroup
+ 
+@@ -197,6 +223,8 @@ public class MainActivity :
+             Flags.terminalGuiSupport() && !java.io.File("/dev/kvm").exists()
+         restartDesktopButton.visibility = if (localDesktopSupported) View.VISIBLE else View.GONE
+         restartDesktopButton.setOnClickListener { triggerRestartDesktop() }
++        stopLinuxButton.visibility = if (localDesktopSupported) View.VISIBLE else View.GONE
++        stopLinuxButton.setOnClickListener { confirmStopLinux() }
+ 
+         updateSoftInputPolicy()
+ 
+@@ -427,9 +455,10 @@ public class MainActivity :
+     }
+ 
+     private fun triggerRestartDesktop() {
+-        if (isRestartingDesktop || java.io.File("/dev/kvm").exists()) return
++        if (isRestartingDesktop || isStoppingLinux || java.io.File("/dev/kvm").exists()) return
+         isRestartingDesktop = true
+         restartDesktopButton.isEnabled = false
++        stopLinuxButton.isEnabled = false
+         Toast.makeText(this, R.string.restart_desktop_in_progress, Toast.LENGTH_SHORT).show()
+         rpcExecutor.execute {
+             val res = LocalLinuxHwcClient.restartDesktop(applicationContext)
+@@ -437,6 +466,7 @@ public class MainActivity :
+                 if (isDestroyed) return@runOnUiThread
+                 isRestartingDesktop = false
+                 restartDesktopButton.isEnabled = true
++                stopLinuxButton.isEnabled = true
+                 if (res.isSuccess) {
+                     Toast.makeText(this, R.string.restart_desktop_success, Toast.LENGTH_SHORT)
+                         .show()
+@@ -452,6 +482,26 @@ public class MainActivity :
+         }
+     }
+ 
++    private fun confirmStopLinux() {
++        if (isStoppingLinux || java.io.File("/dev/kvm").exists()) return
++        AlertDialog.Builder(this)
++            .setTitle(R.string.stop_linux_confirm_title)
++            .setMessage(R.string.stop_linux_confirm_message)
++            .setPositiveButton(R.string.stop_linux_confirm_positive) { _, _ -> triggerStopLinux() }
++            .setNegativeButton(R.string.stop_linux_confirm_cancel, null)
++            .show()
++    }
++
++    private fun triggerStopLinux() {
++        if (isStoppingLinux || java.io.File("/dev/kvm").exists()) return
++        isStoppingLinux = true
++        stopLinuxButton.isEnabled = false
++        restartDesktopButton.isEnabled = false
++        Toast.makeText(this, R.string.stop_linux_in_progress, Toast.LENGTH_SHORT).show()
++        val intent = VmLauncherService.getIntentForShutdown(this, this, stopLinux = true)
++        startService(intent)
++    }
++
+     @Deprecated("Deprecated in Java")
+     override fun onBackPressed() {
+         Log.i(TAG, "MainActivity.onBackPressed() intercepted")
+@@ -571,12 +621,17 @@ public class MainActivity :
+ 
+     override fun onDestroy() {
+         disableManualSoftImeOnLeave()
++        try {
++            unregisterReceiver(linuxStoppedReceiver)
++        } catch (_: IllegalArgumentException) {}
+         executorService.shutdown()
+         rpcExecutor.shutdown()
+         getSystemService<AccessibilityManager>(AccessibilityManager::class.java)
+             .removeAccessibilityStateChangeListener(this)
+         if (isVmRunning) {
+-            val intent = VmLauncherService.getIntentForShutdown(this, this)
++            val stopLinuxOnDestroy = java.io.File("/dev/kvm").exists()
++            val intent =
++                VmLauncherService.getIntentForShutdown(this, this, stopLinux = stopLinuxOnDestroy)
+             startService(intent)
+         }
+         finishAndRemoveTask()
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt b/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
+index 32a2ce2..eccb76f 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
+@@ -145,6 +145,12 @@ class VmLauncherService : Service() {
+             }
+             return START_NOT_STICKY
+         }
++        if (action == ACTION_STOP_LOCAL_AUDIO) {
++            mainWorkerThread.execute {
++                stopLocalAudioClients()
++            }
++            return START_NOT_STICKY
++        }
+ 
+         if (intent == null) {
+             return START_NOT_STICKY
+@@ -178,7 +184,10 @@ class VmLauncherService : Service() {
+                 // ForegroundServiceDidNotStartInTimeException
+                 startForeground(this.hashCode(), notification)
+             }
+-            ACTION_SHUTDOWN_VM -> mainWorkerThread.execute({ doShutdown(resultReceiver) })
++            ACTION_SHUTDOWN_VM -> {
++                val stopLinux = intent.getBooleanExtra(EXTRA_STOP_LINUX, true)
++                mainWorkerThread.execute({ doShutdown(resultReceiver, stopLinux) })
++            }
+             else -> {
+                 Log.e(TAG, "Unknown command " + intent.action)
+                 stopSelf()
+@@ -246,19 +255,56 @@ class VmLauncherService : Service() {
+         }
+     }
+ 
++    private fun isLocalPortListening(host: String, port: Int): Boolean {
++        return try {
++            java.net.Socket().use { sock ->
++                sock.connect(InetSocketAddress(host, port), 200)
++                true
++            }
++        } catch (_: IOException) {
++            false
++        }
++    }
++
++    private fun ensureLocalTtydRunning(ipAddress: String, port: Int) {
++        if (isLocalPortListening(ipAddress, port)) {
++            return
++        }
++        Log.i(TAG, "ttyd not listening on $ipAddress:$port; starting via sysctrl_app.sock")
++        val res = LocalLinuxHwcClient.startTtyd(applicationContext)
++        if (res.isFailure) {
++            Log.w(TAG, "start_ttyd RPC failed", res.exceptionOrNull())
++        }
++        val deadlineMs = System.currentTimeMillis() + 8_000L
++        while (System.currentTimeMillis() < deadlineMs) {
++            if (isLocalPortListening(ipAddress, port)) {
++                return
++            }
++            try {
++                Thread.sleep(150L)
++            } catch (_: InterruptedException) {
++                Thread.currentThread().interrupt()
++                return
++            }
++        }
++    }
++
+     @WorkerThread
+     private fun doStart(displayInfo: DisplayInfo, diskSize: Long, resultReceiver: ResultReceiver) {
+         if (!File("/dev/kvm").exists()) {
+             Log.i(TAG, "No /dev/kvm found; connecting to local Debian chroot ttyd on 127.0.0.1:7681")
+-            resultReceiver.send(RESULT_START, null)
+             val ipAddress = "127.0.0.1"
+             val port = 7681
++            ensureLocalTtydRunning(ipAddress, port)
++            resultReceiver.send(RESULT_START, null)
+             val bundle = Bundle()
+             bundle.putString(KEY_TERMINAL_IPADDRESS, ipAddress)
+             bundle.putInt(KEY_TERMINAL_PORT, port)
+             resultReceiver.send(RESULT_TERMINAL_AVAIL, bundle)
+             startDebianServer(ipAddress)
+-            ensureLocalAudioClient()
++            if (File(filesDir, "ipc/audio.sock").exists()) {
++                ensureLocalAudioClient()
++            }
+             return
+         }
+ 
+@@ -529,10 +575,18 @@ class VmLauncherService : Service() {
+     }
+ 
+     @WorkerThread
+-    private fun doShutdown(resultReceiver: ResultReceiver?) {
++    private fun doShutdown(resultReceiver: ResultReceiver?, stopLinux: Boolean = true) {
+         stopLocalAudioClients()
+         if (runner == null) {
+             resultReceiver?.send(RESULT_SHUTTING_DOWN, null)
++            if (stopLinux && !File("/dev/kvm").exists()) {
++                Log.i(TAG, "Stopping local Debian chroot Linux subsystem via sysctrl_app.sock")
++                val res = LocalLinuxHwcClient.stopLinux(applicationContext)
++                if (res.isFailure) {
++                    Log.w(TAG, "stop_linux RPC failed during shutdown", res.exceptionOrNull())
++                }
++                broadcastLinuxStopped(applicationContext)
++            }
+             stopDebianServer()
+             resultReceiver?.send(RESULT_STOP, null)
+             stopSelf()
+@@ -606,8 +660,12 @@ class VmLauncherService : Service() {
+         private const val EXTRA_DISK_SIZE = PREFIX + "EXTRA_DISK_SIZE"
+ 
+         private const val ACTION_SHUTDOWN_VM: String = PREFIX + "ACTION_SHUTDOWN_VM"
++        private const val EXTRA_STOP_LINUX: String = PREFIX + "EXTRA_STOP_LINUX"
+         private const val ACTION_ENSURE_LOCAL_AUDIO: String =
+             PREFIX + "ACTION_ENSURE_LOCAL_AUDIO"
++        private const val ACTION_STOP_LOCAL_AUDIO: String =
++            PREFIX + "ACTION_STOP_LOCAL_AUDIO"
++        const val ACTION_LINUX_STOPPED: String = PREFIX + "ACTION_LINUX_STOPPED"
+ 
+         private const val RESULT_START = 0
+         private const val RESULT_STOP = 1
+@@ -679,9 +737,14 @@ class VmLauncherService : Service() {
+             return i
+         }
+ 
+-        fun getIntentForShutdown(context: Context, callback: VmLauncherServiceCallback): Intent {
++        fun getIntentForShutdown(
++            context: Context,
++            callback: VmLauncherServiceCallback,
++            stopLinux: Boolean = true,
++        ): Intent {
+             val i = prepareIntent(context, callback)
+             i.setAction(ACTION_SHUTDOWN_VM)
++            i.putExtra(EXTRA_STOP_LINUX, stopLinux)
+             return i
+         }
+ 
+@@ -691,6 +754,19 @@ class VmLauncherService : Service() {
+                     .setAction(ACTION_ENSURE_LOCAL_AUDIO)
+             )
+         }
++
++        fun stopLocalAudio(context: Context) {
++            context.startService(
++                Intent(context.applicationContext, VmLauncherService::class.java)
++                    .setAction(ACTION_STOP_LOCAL_AUDIO)
++            )
++        }
++
++        fun broadcastLinuxStopped(context: Context) {
++            context.sendBroadcast(
++                Intent(ACTION_LINUX_STOPPED).setPackage(context.packageName)
++            )
++        }
+     }
+ }
+ 
+diff --git a/android/TerminalApp/jni/linux_hwc_jni.cpp b/android/TerminalApp/jni/linux_hwc_jni.cpp
+index d030390..1d5484f 100644
+--- a/android/TerminalApp/jni/linux_hwc_jni.cpp
++++ b/android/TerminalApp/jni/linux_hwc_jni.cpp
+@@ -69,7 +69,7 @@ constexpr uint16_t kTypePresentFrame = 101;
+ constexpr uint16_t kTypeClipboardNotify = 102;
+ 
+ constexpr uint64_t kVsyncIdlePauseNs = 5000000000ULL;     // 5000ms
+-constexpr uint64_t kFrameRateVoteDropNs = 8000000000ULL;  // 8000ms
++constexpr uint64_t kFrameRateVoteDropNs = 1500000000ULL;  // 1500ms adaptive drop to 30/60Hz when static
+ constexpr size_t kVsyncShmSize = 4096;
+ constexpr size_t kMaxPayloadBytes = 4u * 1024u * 1024u;
+ constexpr int kMaxAncillaryFds = 8;
+@@ -1101,9 +1101,6 @@ private:
+     }
+ 
+     void DropFrameRateVoteIfIdle() {
+-        if (visible_.load(std::memory_order_acquire)) {
+-            return;
+-        }
+         const uint64_t now = MonotonicNowNs();
+         const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
+         if (now <= last_act || (now - last_act) < kFrameRateVoteDropNs) {
+@@ -1112,9 +1109,6 @@ private:
+         std::shared_ptr<SurfaceControlHolder> holder;
+         {
+             std::lock_guard<std::mutex> lk(surface_mutex_);
+-            if (visible_.load(std::memory_order_acquire)) {
+-                return;
+-            }
+             const uint64_t recheck_act = last_activity_ns_.load(std::memory_order_acquire);
+             const uint64_t recheck_now = MonotonicNowNs();
+             if (recheck_now <= recheck_act ||
+@@ -1452,15 +1446,14 @@ private:
+                                                    &HwcClient::OnChoreographerFrame, this);
+             }
+ 
+-            const bool is_visible = visible_.load(std::memory_order_acquire);
+-            if (!is_visible && idle_ns >= kFrameRateVoteDropNs) {
++            if (idle_ns >= kFrameRateVoteDropNs) {
+                 DropFrameRateVoteIfIdle();
+             }
+ 
+             int timeout_ms = -1;
+             if (choreo_armed_.load(std::memory_order_acquire)) {
+                 timeout_ms = 250;
+-            } else if (!is_visible) {
++            } else {
+                 bool has_vote = false;
+                 {
+                     std::lock_guard<std::mutex> lk(surface_mutex_);
+diff --git a/android/TerminalApp/res/layout/activity_display.xml b/android/TerminalApp/res/layout/activity_display.xml
+index ddbc0ab..078f8b8 100644
+--- a/android/TerminalApp/res/layout/activity_display.xml
++++ b/android/TerminalApp/res/layout/activity_display.xml
+@@ -65,6 +65,24 @@
+         app:layout_constraintStart_toStartOf="parent"
+         app:layout_constraintEnd_toEndOf="parent" />
+ 
++    <TextView
++        android:id="@+id/linux_starting_overlay"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:background="@drawable/bg_lock_status_banner"
++        android:elevation="8dp"
++        android:gravity="center"
++        android:paddingHorizontal="24dp"
++        android:paddingVertical="14dp"
++        android:text="@string/start_linux_in_progress"
++        android:textColor="@android:color/white"
++        android:textSize="15sp"
++        android:visibility="gone"
++        app:layout_constraintTop_toTopOf="@+id/surface_view"
++        app:layout_constraintBottom_toBottomOf="@+id/surface_view"
++        app:layout_constraintStart_toStartOf="parent"
++        app:layout_constraintEnd_toEndOf="parent" />
++
+     <androidx.constraintlayout.helper.widget.Flow
+         android:id="@+id/display_flow"
+         android:layout_width="0dp"
+@@ -74,7 +92,7 @@
+         app:layout_constraintBottom_toTopOf="@+id/display_activity_modifier_keys_container"
+         app:layout_constraintStart_toStartOf="parent"
+         app:layout_constraintEnd_toEndOf="parent"
+-        app:constraint_referenced_ids="fullscreen_button,keyboard_button,modifier_keys_button,pip_button,mouse_lock_button,restart_desktop_button,shortcut_lock_button"
++        app:constraint_referenced_ids="fullscreen_button,keyboard_button,modifier_keys_button,pip_button,mouse_lock_button,restart_desktop_button,stop_linux_button,shortcut_lock_button"
+         app:flow_horizontalStyle="spread"
+         app:flow_wrapMode="chain" />
+ 
+@@ -132,6 +150,20 @@
+         app:icon="@drawable/baseline_settings_backup_restore_24"
+         app:iconPadding="6dp" />
+ 
++    <com.google.android.material.button.MaterialButton
++        android:id="@+id/stop_linux_button"
++        style="@style/Widget.Material3.Button.OutlinedButton.Icon"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:minHeight="40dp"
++        android:paddingHorizontal="12dp"
++        android:text="@string/stop_linux"
++        android:textSize="12sp"
++        android:contentDescription="@string/stop_linux_desc"
++        android:visibility="gone"
++        app:icon="@drawable/ic_close"
++        app:iconPadding="6dp" />
++
+     <ImageButton
+         android:id="@+id/shortcut_lock_button"
+         android:layout_width="48dp"
+diff --git a/android/TerminalApp/res/layout/activity_headless.xml b/android/TerminalApp/res/layout/activity_headless.xml
+index 2fd9333..d845a24 100644
+--- a/android/TerminalApp/res/layout/activity_headless.xml
++++ b/android/TerminalApp/res/layout/activity_headless.xml
+@@ -87,6 +87,19 @@
+             android:visibility="gone"
+             app:icon="@drawable/baseline_settings_backup_restore_24"
+             app:iconPadding="4dp" />
++        <com.google.android.material.button.MaterialButton
++            android:id="@+id/stop_linux_button"
++            style="@style/Widget.Material3.Button.OutlinedButton.Icon"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:minHeight="40dp"
++            android:paddingHorizontal="10dp"
++            android:text="@string/stop_linux"
++            android:textSize="12sp"
++            android:contentDescription="@string/stop_linux_desc"
++            android:visibility="gone"
++            app:icon="@drawable/ic_close"
++            app:iconPadding="4dp" />
+         <Button
+             android:id="@+id/settings_button"
+             style="?attr/materialIconButtonStyle"
+diff --git a/android/TerminalApp/res/values-zh-rCN/strings.xml b/android/TerminalApp/res/values-zh-rCN/strings.xml
+index a6803de..2570dab 100644
+--- a/android/TerminalApp/res/values-zh-rCN/strings.xml
++++ b/android/TerminalApp/res/values-zh-rCN/strings.xml
+@@ -110,4 +110,15 @@
+     <string name="restart_desktop_in_progress">正在重启桌面…</string>
+     <string name="restart_desktop_success">桌面已重启</string>
+     <string name="restart_desktop_failed">重启桌面失败：<xliff:g id="error">%1$s</xliff:g></string>
++    <string name="stop_linux">关闭 Linux</string>
++    <string name="stop_linux_desc">关闭 Linux 桌面与所有后台服务</string>
++    <string name="stop_linux_confirm_title">关闭 Linux？</string>
++    <string name="stop_linux_confirm_message">将停止 Linux 桌面、终端和全部后台进程以释放内存并降低耗电，未保存的工作将会丢失。</string>
++    <string name="stop_linux_confirm_positive">关闭</string>
++    <string name="stop_linux_confirm_cancel">取消</string>
++    <string name="stop_linux_in_progress">正在关闭 Linux…</string>
++    <string name="stop_linux_success">Linux 已关闭</string>
++    <string name="stop_linux_failed">关闭 Linux 失败：<xliff:g id="error">%1$s</xliff:g></string>
++    <string name="start_linux_in_progress">正在启动 Linux 桌面…</string>
++    <string name="start_linux_failed">启动 Linux 桌面失败：<xliff:g id="error">%1$s</xliff:g></string>
+ </resources>
+diff --git a/android/TerminalApp/res/values/strings.xml b/android/TerminalApp/res/values/strings.xml
+index 16804aa..22d1fca 100644
+--- a/android/TerminalApp/res/values/strings.xml
++++ b/android/TerminalApp/res/values/strings.xml
+@@ -225,4 +225,26 @@
+     <string name="restart_desktop_success">Linux desktop restarted</string>
+     <!-- Error toast shown if restarting the Linux desktop failed [CHAR LIMIT=none] -->
+     <string name="restart_desktop_failed">Failed to restart desktop: <xliff:g id="error" example="timeout">%1$s</xliff:g></string>
++    <!-- Button label to shut down the local Linux subsystem [CHAR LIMIT=24] -->
++    <string name="stop_linux">Shut Down Linux</string>
++    <!-- Content description for shutting down Linux [CHAR LIMIT=none] -->
++    <string name="stop_linux_desc">Shut down Linux desktop and background services</string>
++    <!-- Confirmation dialog title for shutting down Linux [CHAR LIMIT=none] -->
++    <string name="stop_linux_confirm_title">Shut down Linux?</string>
++    <!-- Confirmation dialog message for shutting down Linux [CHAR LIMIT=none] -->
++    <string name="stop_linux_confirm_message">This will stop the Linux desktop, terminal, and all Linux background processes to save battery and memory. Unsaved work will be lost.</string>
++    <!-- Confirmation dialog positive button [CHAR LIMIT=16] -->
++    <string name="stop_linux_confirm_positive">Shut down</string>
++    <!-- Confirmation dialog cancel button [CHAR LIMIT=16] -->
++    <string name="stop_linux_confirm_cancel">Cancel</string>
++    <!-- Status message shown while shutting down Linux [CHAR LIMIT=none] -->
++    <string name="stop_linux_in_progress">Shutting down Linux…</string>
++    <!-- Status message shown after Linux shuts down [CHAR LIMIT=none] -->
++    <string name="stop_linux_success">Linux shut down</string>
++    <!-- Error toast shown if shutting down Linux failed [CHAR LIMIT=none] -->
++    <string name="stop_linux_failed">Failed to shut down Linux: <xliff:g id="error" example="timeout">%1$s</xliff:g></string>
++    <!-- Overlay message while starting Linux desktop on demand [CHAR LIMIT=none] -->
++    <string name="start_linux_in_progress">Starting Linux desktop…</string>
++    <!-- Error message if starting Linux desktop failed [CHAR LIMIT=none] -->
++    <string name="start_linux_failed">Failed to start Linux desktop: <xliff:g id="error" example="timeout">%1$s</xliff:g></string>
+ </resources>

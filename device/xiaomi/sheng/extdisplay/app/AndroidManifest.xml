@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.xiaomi.sheng.extdisplay"
+    android:versionCode="5"
+    android:versionName="1.4">
+
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <application
+        android:name=".ExtDisplayApp"
+        android:label="@string/app_name"
+        android:icon="@drawable/ic_ext_display_launcher"
+        android:roundIcon="@drawable/ic_ext_display_launcher"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode"
+            android:theme="@style/AppTheme">
+            <layout
+                android:defaultWidth="540dp"
+                android:defaultHeight="720dp"
+                android:gravity="center"
+                android:minWidth="360dp"
+                android:minHeight="440dp" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
+        </activity>
+
+        <!-- Android Settings -> Connected devices (设置 -> 已连接的设备) -->
+        <activity-alias
+            android:name=".SettingsConnectEntry"
+            android:targetActivity=".MainActivity"
+            android:label="@string/settings_entry_title"
+            android:icon="@drawable/ic_ext_display"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.android.settings.action.IA_SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="com.android.settings.category"
+                android:value="com.android.settings.category.ia.connect" />
+            <meta-data
+                android:name="com.android.settings.keyhint"
+                android:value="sheng_ext_display_connect" />
+            <meta-data
+                android:name="com.android.settings.icon"
+                android:resource="@drawable/ic_ext_display" />
+            <meta-data
+                android:name="com.android.settings.icon_tintable"
+                android:value="true" />
+            <meta-data
+                android:name="com.android.settings.order"
+                android:value="-5" />
+            <meta-data
+                android:name="com.android.settings.profile"
+                android:value="primary_profile_only" />
+            <meta-data
+                android:name="com.android.settings.summary_uri"
+                android:value="content://com.xiaomi.sheng.extdisplay.settings/getDynamicSummary" />
+        </activity-alias>
+
+        <!-- Android Settings -> Display (设置 -> 显示) -->
+        <activity-alias
+            android:name=".SettingsDisplayEntry"
+            android:targetActivity=".MainActivity"
+            android:label="@string/settings_entry_title"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.android.settings.action.IA_SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="com.android.settings.category"
+                android:value="com.android.settings.category.ia.display" />
+            <meta-data
+                android:name="com.android.settings.group_key"
+                android:value="category_other" />
+            <meta-data
+                android:name="com.android.settings.keyhint"
+                android:value="sheng_ext_display_display" />
+            <meta-data
+                android:name="com.android.settings.order"
+                android:value="-10" />
+            <meta-data
+                android:name="com.android.settings.profile"
+                android:value="primary_profile_only" />
+            <meta-data
+                android:name="com.android.settings.summary_uri"
+                android:value="content://com.xiaomi.sheng.extdisplay.settings/getDynamicSummary" />
+        </activity-alias>
+
+        <!-- Windows-style Win+P Projection Switcher Panel -->
+        <activity
+            android:name=".WinPActivity"
+            android:label="@string/winp_title"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.xiaomi.sheng.extdisplay.winp"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode"
+            android:theme="@style/WinPTheme">
+            <layout
+                android:defaultWidth="408dp"
+                android:defaultHeight="620dp"
+                android:gravity="end|center_vertical"
+                android:minWidth="340dp"
+                android:minHeight="440dp" />
+            <intent-filter>
+                <action android:name="com.xiaomi.sheng.extdisplay.ACTION_WIN_P" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Dynamic Summary Provider for Android Settings IA_SETTINGS tiles -->
+        <provider
+            android:name=".ExtDisplaySummaryProvider"
+            android:authorities="com.xiaomi.sheng.extdisplay.settings"
+            android:exported="true" />
+
+        <service
+            android:name=".ExtDisplayTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_ext_display"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="false" />
+        </service>
+
+        <service
+            android:name=".DesktopModeTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_desktop_window"
+            android:label="@string/desktop_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <receiver
+            android:name=".StateReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.xiaomi.sheng.extdisplay.ACTION_STATE_CHANGED" />
+                <action android:name="com.xiaomi.sheng.extdisplay.ACTION_DESKTOP_MODE_CHANGED" />
+                <action android:name="com.xiaomi.sheng.extdisplay.ACTION_SET_MODE" />
+                <action android:name="com.xiaomi.sheng.extdisplay.ACTION_SHOW_OSD" />
+                <action android:name="com.xiaomi.sheng.extdisplay.ACTION_HIDE_OSD" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

@@ -1,0 +1,6 @@
+// Grant authorization in the Debian desktop chroot (no logind session) for droid / sudo.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "droid" || subject.isInGroup("sudo")) {
+        return polkit.Result.YES;
+    }
+});

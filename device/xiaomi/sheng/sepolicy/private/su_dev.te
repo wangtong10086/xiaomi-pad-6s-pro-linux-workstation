@@ -1,0 +1,6 @@
+# Development userdebug/eng product for sheng: keep root debugging domain (su)
+# permissive as in AOSP userdebug so init preseed/chroot/weston services and
+# `adb root` work while keeping global SELinux Enforcing and neverallows intact.
+userdebug_or_eng(`
+  permissive su;
+')

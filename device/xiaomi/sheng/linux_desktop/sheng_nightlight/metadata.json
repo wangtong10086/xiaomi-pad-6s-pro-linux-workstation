@@ -1,0 +1,9 @@
+{
+    "KPlugin": {
+        "Category": "Appearance",
+        "Description": "Applies Night Light color temperature via OpenGL compositing when the output backend does not implement hardware channel factors",
+        "EnabledByDefault": true,
+        "License": "GPL-2.0-or-later",
+        "Name": "Night Light Software Tint"
+    }
+}

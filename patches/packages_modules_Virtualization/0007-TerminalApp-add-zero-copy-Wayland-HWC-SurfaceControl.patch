@@ -1,0 +1,3389 @@
+From 404f49211ae35555a15eb1f2a474c97765312d21 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 02:43:53 +0800
+Subject: [PATCH 07/17] TerminalApp: add zero-copy Wayland HWC SurfaceControl &
+ AAudio MMAP JNI bridge for sheng
+
+Change-Id: I7fadcc7dcf9b25a24c93bed6a0ddf326e9294c7e
+---
+ android/TerminalApp/Android.bp                |   27 +
+ .../terminal/DisplayActivity.kt               |  108 +-
+ .../terminal/DisplaySurfaceView.kt            |   86 +-
+ .../terminal/LocalLinuxAAudioClient.kt        |   88 +
+ .../terminal/LocalLinuxHwcClient.kt           |  654 +++++++
+ .../terminal/VmLauncherService.kt             |   41 +-
+ android/TerminalApp/jni/linux_aaudio_jni.cpp  |  554 ++++++
+ android/TerminalApp/jni/linux_hwc_jni.cpp     | 1535 +++++++++++++++++
+ 8 files changed, 3023 insertions(+), 70 deletions(-)
+ create mode 100644 android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxAAudioClient.kt
+ create mode 100644 android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+ create mode 100644 android/TerminalApp/jni/linux_aaudio_jni.cpp
+ create mode 100644 android/TerminalApp/jni/linux_hwc_jni.cpp
+
+diff --git a/android/TerminalApp/Android.bp b/android/TerminalApp/Android.bp
+index 040c86d..b59f6d4 100644
+--- a/android/TerminalApp/Android.bp
++++ b/android/TerminalApp/Android.bp
+@@ -2,6 +2,32 @@ package {
+     default_applicable_licenses: ["Android-Apache-2.0"],
+ }
+ 
++cc_library_shared {
++    name: "liblinux_hwc_jni",
++    defaults: ["avf_build_flags_cc"],
++    srcs: [
++        "jni/linux_hwc_jni.cpp",
++        "jni/linux_aaudio_jni.cpp",
++    ],
++    cflags: [
++        "-Wall",
++        "-Werror",
++        "-O3",
++    ],
++    header_libs: [
++        "jni_headers",
++    ],
++    shared_libs: [
++        "libandroid",
++        "libnativewindow",
++        "libaaudio",
++        "liblog",
++    ],
++    apex_available: [
++        "com.android.virt",
++    ],
++}
++
+ android_app {
+     name: "VmTerminalApp",
+     srcs: [
+@@ -29,6 +55,7 @@ android_app {
+     ],
+     jni_libs: [
+         "libforwarder_host_jni",
++        "liblinux_hwc_jni",
+     ],
+     libs: [
+         "androidx.annotation_annotation",
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+index 6de079f..c38f9d6 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+@@ -71,6 +71,7 @@ class DisplayActivity : BaseActivity() {
+     private var hasPointerCapture = false
+     private var debianVm: VirtualMachine? = null
+     private var localDisplayClient: LocalLinuxDisplayClient? = null
++    private var localHwcClient: LocalLinuxHwcClient? = null
+ 
+     private var isShortcutLocked = true
+     private var userExplicitlyUnlocked = false
+@@ -141,7 +142,7 @@ class DisplayActivity : BaseActivity() {
+         if (debianVm == null) {
+             VmLauncherService.ensureLocalAudio(this)
+         }
+-        localDisplayClient?.start()
++        startDisplayClient()
+         syncWindowTitle()
+     }
+ 
+@@ -149,7 +150,7 @@ class DisplayActivity : BaseActivity() {
+         super.onNewIntent(intent)
+         setIntent(intent)
+         switchingToAndroid = false
+-        localDisplayClient?.start()
++        startDisplayClient()
+         handleSwitchIntent(intent, isNewIntent = true)
+         mainView.requestFocus()
+     }
+@@ -157,7 +158,7 @@ class DisplayActivity : BaseActivity() {
+     override fun onResume() {
+         super.onResume()
+         if (!switchingToAndroid) {
+-            localDisplayClient?.start()
++            startDisplayClient()
+             if (isFullscreenMode && !isInPictureInPictureMode) {
+                 makeFullscreen()
+             }
+@@ -168,8 +169,8 @@ class DisplayActivity : BaseActivity() {
+ 
+     override fun onStop() {
+         switchingToAndroid = false
+-        localDisplayClient?.releaseAllKeys()
+-        localDisplayClient?.stop()
++        releaseAllLinuxKeys()
++        stopDisplayClient()
+         super.onStop()
+     }
+ 
+@@ -179,7 +180,11 @@ class DisplayActivity : BaseActivity() {
+         mainHandler.removeCallbacks(clearSwitchingToAndroidRunnable)
+         clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
+         window.decorView.removeOnAttachStateChangeListener(decorAttachListener)
+-        localDisplayClient?.releaseAllKeys()
++        releaseAllLinuxKeys()
++        mainView.hwcClient = null
++        mainView.displayClient = null
++        localHwcClient?.destroy()
++        localHwcClient = null
+         localDisplayClient?.destroy()
+         localDisplayClient = null
+         super.onDestroy()
+@@ -202,6 +207,7 @@ class DisplayActivity : BaseActivity() {
+                 event.scanCode == 1 ||
+                 (event.scanCode == 158 && event.isFromSource(InputDevice.SOURCE_KEYBOARD))
+         ) {
++            localHwcClient?.sendKeyEvent(event)
+             localDisplayClient?.sendKeyEvent(event)
+             if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+                 debianVm?.sendKeyEvent(0x01.toShort(), event.action == KeyEvent.ACTION_DOWN)
+@@ -219,10 +225,36 @@ class DisplayActivity : BaseActivity() {
+         return super.dispatchKeyEvent(event)
+     }
+ 
++    private fun startDisplayClient() {
++        localHwcClient?.start()
++        localDisplayClient?.start()
++    }
++
++    private fun stopDisplayClient() {
++        localHwcClient?.stop()
++        localDisplayClient?.stop()
++    }
++
++    private fun releaseAllLinuxKeys() {
++        localHwcClient?.releaseAllKeys()
++        localDisplayClient?.releaseAllKeys()
++    }
++
++    private fun handleNativeHwcHotkey(hotkeyId: Int) {
++        when (hotkeyId) {
++            LocalLinuxHwcClient.HOTKEY_OS_SWITCH_TO_ANDROID -> switchToAndroid()
++            LocalLinuxHwcClient.HOTKEY_TOGGLE_KEY_LOCK -> toggleShortcutLock(showBanner = true)
++            LocalLinuxHwcClient.HOTKEY_TOGGLE_TOOLBAR -> toggleToolbarAndFullscreen()
++        }
++    }
++
+     private fun setupLocalDisplayAndInput() {
+         cursorView.visibility = View.GONE
+-        val width = LocalLinuxDisplayClient.DEFAULT_WIDTH
+-        val height = LocalLinuxDisplayClient.DEFAULT_HEIGHT
++        val useHwc = java.io.File(filesDir, "ipc/display.sock").exists()
++        val width =
++            if (useHwc) LocalLinuxHwcClient.DEFAULT_WIDTH else LocalLinuxDisplayClient.DEFAULT_WIDTH
++        val height =
++            if (useHwc) LocalLinuxHwcClient.DEFAULT_HEIGHT else LocalLinuxDisplayClient.DEFAULT_HEIGHT
+         (mainView.layoutParams as ConstraintLayout.LayoutParams).dimensionRatio = null
+         updatePictureInPictureParamsForSize(width, height)
+         mainView.post {
+@@ -230,22 +262,38 @@ class DisplayActivity : BaseActivity() {
+                 updatePictureInPictureParamsForSize(width, height)
+             }
+         }
+-        val client =
+-            LocalLinuxDisplayClient(
+-                surfaceView = mainView,
+-                onServerCutText = { text -> handleLinuxCutText(text) },
+-                onDesktopSizeChanged = { w, h ->
+-                    if (!isInPictureInPictureMode) {
+-                        updatePictureInPictureParamsForSize(w, h)
+-                    }
+-                },
+-                onConnected = { syncAndroidClipboardToLinux() },
+-            )
+-        localDisplayClient = client
+-        mainView.displayClient = client
+         mainView.onLocalHotkey = { event -> handleLocalHotkey(event) }
+         mainView.shortcutLockActive = isShortcutLocked
+-        client.start()
++        if (useHwc) {
++            val hwcClient =
++                LocalLinuxHwcClient(
++                    surfaceView = mainView,
++                    onServerCutText = { text -> handleLinuxCutText(text) },
++                    onHotkey = { hotkeyId -> handleNativeHwcHotkey(hotkeyId) },
++                )
++            localHwcClient = hwcClient
++            mainView.hwcClient = hwcClient
++            hwcClient.setInPictureInPicture(isInPictureInPictureMode)
++            hwcClient.setShortcutGrabEnabled(
++                isShortcutLocked && windowHasFocus && !isInPictureInPictureMode
++            )
++            hwcClient.start()
++        } else {
++            val client =
++                LocalLinuxDisplayClient(
++                    surfaceView = mainView,
++                    onServerCutText = { text -> handleLinuxCutText(text) },
++                    onDesktopSizeChanged = { w, h ->
++                        if (!isInPictureInPictureMode) {
++                            updatePictureInPictureParamsForSize(w, h)
++                        }
++                    },
++                    onConnected = { syncAndroidClipboardToLinux() },
++                )
++            localDisplayClient = client
++            mainView.displayClient = client
++            client.start()
++        }
+         VmLauncherService.ensureLocalAudio(this)
+     }
+ 
+@@ -389,7 +437,7 @@ class DisplayActivity : BaseActivity() {
+         mainHandler.postDelayed(clearSwitchingToAndroidRunnable, 1500L)
+         isShortcutLocked = false
+         mainView.shortcutLockActive = false
+-        localDisplayClient?.releaseAllKeys()
++        releaseAllLinuxKeys()
+         hideLockStatusBanner()
+         updateShortcutLockButtonUi()
+         syncWindowTitle()
+@@ -421,7 +469,7 @@ class DisplayActivity : BaseActivity() {
+ 
+     private fun setupButtons() {
+         pipButton.setOnClickListener {
+-            localDisplayClient?.releaseAllKeys()
++            releaseAllLinuxKeys()
+             enterPictureInPictureMode(pictureInPictureParams)
+         }
+ 
+@@ -463,7 +511,7 @@ class DisplayActivity : BaseActivity() {
+         ) {
+             if (event.repeatCount == 0) {
+                 consumedLocalHotkeyKeys.add(keyCode)
+-                localDisplayClient?.releaseAllKeys()
++                releaseAllLinuxKeys()
+                 when (keyCode) {
+                     KeyEvent.KEYCODE_G -> toggleShortcutLock(showBanner = true)
+                     KeyEvent.KEYCODE_F -> toggleToolbarAndFullscreen()
+@@ -478,7 +526,7 @@ class DisplayActivity : BaseActivity() {
+     }
+ 
+     private fun toggleShortcutLock(showBanner: Boolean) {
+-        localDisplayClient?.releaseAllKeys()
++        releaseAllLinuxKeys()
+         isShortcutLocked = !isShortcutLocked
+         userExplicitlyUnlocked = !isShortcutLocked
+         mainView.shortcutLockActive = isShortcutLocked && !isInPictureInPictureMode
+@@ -542,6 +590,7 @@ class DisplayActivity : BaseActivity() {
+ 
+     private fun syncWindowTitle() {
+         val shouldLock = isShortcutLocked && windowHasFocus && !isInPictureInPictureMode
++        localHwcClient?.setShortcutGrabEnabled(shouldLock)
+         val targetTitle =
+             if (shouldLock) {
+                 "$BASE_WINDOW_TITLE$LINUX_KEY_LOCK_SUFFIX"
+@@ -585,9 +634,10 @@ class DisplayActivity : BaseActivity() {
+         newConfig: Configuration,
+     ) {
+         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
++        localHwcClient?.setInPictureInPicture(isInPictureInPictureMode)
+         localDisplayClient?.setInPictureInPicture(isInPictureInPictureMode)
+         if (isInPictureInPictureMode) {
+-            localDisplayClient?.releaseAllKeys()
++            releaseAllLinuxKeys()
+             setToolbarVisible(false)
+             hideLockStatusBanner()
+             mainView.shortcutLockActive = false
+@@ -628,6 +678,7 @@ class DisplayActivity : BaseActivity() {
+                         BTN_KEY_CODE_MAP[view.id]?.let { keyCode ->
+                             val down = event.action == MotionEvent.ACTION_DOWN
+                             debianVm?.sendKeyEvent(keyCode, down)
++                            localHwcClient?.sendLinuxKeyCode(keyCode, down)
+                             localDisplayClient?.sendLinuxKeyCode(keyCode, down)
+                         }
+                     }
+@@ -688,7 +739,7 @@ class DisplayActivity : BaseActivity() {
+         super.onWindowFocusChanged(hasFocus)
+         windowHasFocus = hasFocus
+         if (!hasFocus) {
+-            localDisplayClient?.releaseAllKeys()
++            releaseAllLinuxKeys()
+             syncWindowTitle()
+             return
+         }
+@@ -731,6 +782,7 @@ class DisplayActivity : BaseActivity() {
+             return
+         }
+         lastSentClipboardToLinux = text
++        localHwcClient?.sendCutText(text)
+         localDisplayClient?.sendCutText(text)
+     }
+ 
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+index de6f711..65d2ceb 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+@@ -30,6 +30,7 @@ val HARDWARE_KEYCODE_SHIFT: Short = 42
+ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(context, attrs) {
+     lateinit var virtualMachine: VirtualMachine
+     var displayClient: LocalLinuxDisplayClient? = null
++    var hwcClient: LocalLinuxHwcClient? = null
+     var localKeyCallback: ((KeyEvent) -> Boolean)? = null
+     var shortcutLockActive: Boolean = true
+     var onLocalHotkey: ((KeyEvent) -> Boolean)? = null
+@@ -39,18 +40,27 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         setFocusableInTouchMode(true)
+     }
+ 
++    private fun forwardKeyEvent(event: KeyEvent): Boolean? {
++        hwcClient?.let {
++            it.sendKeyEvent(event)
++            return true
++        }
++        displayClient?.let {
++            it.sendKeyEvent(event)
++            return true
++        }
++        localKeyCallback?.let {
++            return it(event)
++        }
++        return null
++    }
++
+     override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+         if (onLocalHotkey?.invoke(event) == true) {
+             return true
+         }
+         if (shortcutLockActive && !isAndroidPassthroughKey(keyCode)) {
+-            displayClient?.let {
+-                it.sendKeyEvent(event)
+-                return true
+-            }
+-            localKeyCallback?.let {
+-                return it(event)
+-            }
++            forwardKeyEvent(event)?.let { return it }
+         }
+         return super.onKeyPreIme(keyCode, event)
+     }
+@@ -62,13 +72,7 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         if (onLocalHotkey?.invoke(event) == true) {
+             return true
+         }
+-        displayClient?.let {
+-            it.sendKeyEvent(event)
+-            return true
+-        }
+-        localKeyCallback?.let {
+-            return it(event)
+-        }
++        forwardKeyEvent(event)?.let { return it }
+         return super.dispatchKeyEvent(event)
+     }
+ 
+@@ -188,13 +192,7 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+             if (onLocalHotkey?.invoke(event) == true) {
+                 return true
+             }
+-            displayClient?.let {
+-                it.sendKeyEvent(event)
+-                return true
+-            }
+-            localKeyCallback?.let {
+-                return it(event)
+-            }
++            forwardKeyEvent(event)?.let { return it }
+             if (event.isShiftPressed || shouldSyntheticallyPressShift(event)) {
+                 virtualMachine.sendKeyEvent(HARDWARE_KEYCODE_SHIFT, true)
+             }
+@@ -210,31 +208,49 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         }
+ 
+         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+-            val client = displayClient
+-            if (text != null && client != null) {
+-                client.sendUnicodeText(text)
+-                return true
++            if (text != null) {
++                hwcClient?.let {
++                    it.sendUnicodeText(text)
++                    return true
++                }
++                displayClient?.let {
++                    it.sendUnicodeText(text)
++                    return true
++                }
+             }
+             return super.commitText(text, newCursorPosition)
+         }
+ 
+         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+-            val client = displayClient
+-            if (client != null && beforeLength > 0 && afterLength == 0) {
+-                repeat(beforeLength.coerceAtMost(16)) {
+-                    client.sendKeysym(0xff08, true)
+-                    client.sendKeysym(0xff08, false)
++            if (beforeLength > 0 && afterLength == 0) {
++                val count = beforeLength.coerceAtMost(16)
++                hwcClient?.let { client ->
++                    repeat(count) {
++                        client.sendLinuxKeyCode(14.toShort(), true)
++                        client.sendLinuxKeyCode(14.toShort(), false)
++                    }
++                    return true
++                }
++                displayClient?.let { client ->
++                    repeat(count) {
++                        client.sendKeysym(0xff08, true)
++                        client.sendKeysym(0xff08, false)
++                    }
++                    return true
+                 }
+-                return true
+             }
+             return super.deleteSurroundingText(beforeLength, afterLength)
+         }
+ 
+         override fun performEditorAction(editorAction: Int): Boolean {
+-            val client = displayClient
+-            if (client != null) {
+-                client.sendKeysym(0xff0d, true)
+-                client.sendKeysym(0xff0d, false)
++            hwcClient?.let {
++                it.sendLinuxKeyCode(28.toShort(), true)
++                it.sendLinuxKeyCode(28.toShort(), false)
++                return true
++            }
++            displayClient?.let {
++                it.sendKeysym(0xff0d, true)
++                it.sendKeysym(0xff0d, false)
+                 return true
+             }
+             return super.performEditorAction(editorAction)
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxAAudioClient.kt b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxAAudioClient.kt
+new file mode 100644
+index 0000000..10698d1
+--- /dev/null
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxAAudioClient.kt
+@@ -0,0 +1,88 @@
++/*
++ * Copyright (C) 2025 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.virtualization.terminal
++
++import android.util.Log
++
++/**
++ * Shared-memory PipeWire -> AAudio low-latency client for local Linux desktop.
++ *
++ * Connects to <filesDir>/ipc/audio.sock, creates a 69632B ASharedMemory F32LE stereo ring, passes
++ * its fd via SCM_RIGHTS, and responds to 'P'/'S' playback state commands.
++ */
++class LocalLinuxAAudioClient(private val audioSockPath: String) {
++    private val lock = Any()
++    private var nativeHandle: Long = 0L
++    private var started: Boolean = false
++    private var destroyed: Boolean = false
++
++    fun start() {
++        synchronized(lock) {
++            if (destroyed) return
++            if (nativeHandle == 0L) {
++                nativeHandle = nativeCreate(audioSockPath)
++                if (nativeHandle == 0L) {
++                    Log.e(TAG, "Failed to initialize native AAudio shared memory client")
++                    return
++                }
++            }
++            if (!started) {
++                started = true
++                nativeStart(nativeHandle)
++            }
++        }
++    }
++
++    fun stop() {
++        synchronized(lock) {
++            if (nativeHandle != 0L && started) {
++                started = false
++                nativeStop(nativeHandle)
++            }
++        }
++    }
++
++    fun destroy() {
++        val h: Long
++        synchronized(lock) {
++            if (destroyed) return
++            destroyed = true
++            started = false
++            h = nativeHandle
++            nativeHandle = 0L
++        }
++        if (h != 0L) {
++            nativeStop(h)
++            nativeDestroy(h)
++        }
++    }
++
++    companion object {
++        private const val TAG = "LocalLinuxAAudioClient"
++
++        init {
++            System.loadLibrary("linux_hwc_jni")
++        }
++
++        @JvmStatic private external fun nativeCreate(audioSockPath: String): Long
++
++        @JvmStatic private external fun nativeStart(handle: Long)
++
++        @JvmStatic private external fun nativeStop(handle: Long)
++
++        @JvmStatic private external fun nativeDestroy(handle: Long)
++    }
++}
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+new file mode 100644
+index 0000000..a41c39e
+--- /dev/null
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+@@ -0,0 +1,654 @@
++/*
++ * Copyright (C) 2025 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.virtualization.terminal
++
++import android.os.Handler
++import android.os.Looper
++import android.util.Log
++import android.view.InputDevice
++import android.view.KeyEvent
++import android.view.MotionEvent
++import android.view.Surface
++import android.view.SurfaceHolder
++import androidx.annotation.Keep
++import java.io.File
++import java.nio.charset.StandardCharsets
++
++/**
++ * Zero-copy Wayland/SurfaceControl display & input client for local Linux desktop.
++ *
++ * Connects to:
++ *  - <filesDir>/ipc/display.sock (Shwc swapchain AHardwareBuffers + ASurfaceControl + Choreographer)
++ *  - <filesDir>/ipc/input.sock   (sheng-input-mux control/hotkey 'A' channel)
++ */
++class LocalLinuxHwcClient(
++    private val surfaceView: DisplaySurfaceView,
++    private val onServerCutText: (String) -> Unit,
++    private val onHotkey: (Int) -> Unit,
++) {
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val stateLock = Any()
++
++    private var nativeHandle: Long = 0L
++    private var started: Boolean = false
++    private var destroyed: Boolean = false
++    private var inPictureInPicture: Boolean = false
++    private var lastMouseButtons: Int = 0
++
++    private val surfaceCallback =
++        object : SurfaceHolder.Callback {
++            override fun surfaceCreated(holder: SurfaceHolder) {
++                val h = synchronized(stateLock) { nativeHandle }
++                if (h != 0L) {
++                    val w = surfaceView.width.coerceAtLeast(1)
++                    val ht = surfaceView.height.coerceAtLeast(1)
++                    nativeSetSurface(h, holder.surface, w, ht)
++                }
++            }
++
++            override fun surfaceChanged(
++                holder: SurfaceHolder,
++                format: Int,
++                width: Int,
++                height: Int,
++            ) {
++                val h = synchronized(stateLock) { nativeHandle }
++                if (h != 0L) {
++                    nativeUpdateSurfaceSize(h, width, height)
++                }
++            }
++
++            override fun surfaceDestroyed(holder: SurfaceHolder) {
++                val h = synchronized(stateLock) { nativeHandle }
++                if (h != 0L) {
++                    nativeSetSurface(h, null, 0, 0)
++                }
++            }
++        }
++
++    init {
++        val ipcDir = File(surfaceView.context.filesDir, "ipc")
++        val displaySock = File(ipcDir, "display.sock").absolutePath
++        val inputSock = File(ipcDir, "input.sock").absolutePath
++        nativeHandle = nativeCreate(this, displaySock, inputSock)
++        if (nativeHandle == 0L) {
++            Log.e(TAG, "Failed to initialize native HWC swapchain client")
++        }
++
++        surfaceView.holder.addCallback(surfaceCallback)
++        val currentSurface = surfaceView.holder.surface
++        if (nativeHandle != 0L && currentSurface != null && currentSurface.isValid) {
++            nativeSetSurface(
++                nativeHandle,
++                currentSurface,
++                surfaceView.width.coerceAtLeast(DEFAULT_WIDTH),
++                surfaceView.height.coerceAtLeast(DEFAULT_HEIGHT),
++            )
++        }
++
++        surfaceView.setOnTouchListener { _, event -> handleTouchEvent(event) }
++        surfaceView.setOnHoverListener { _, event -> handleHoverEvent(event) }
++        surfaceView.setOnGenericMotionListener { _, event -> handleGenericMotionEvent(event) }
++        surfaceView.setOnCapturedPointerListener { _, event -> handleCapturedPointerEvent(event) }
++    }
++
++    fun start() {
++        synchronized(stateLock) {
++            if (destroyed || nativeHandle == 0L) return
++            nativeSetVisible(nativeHandle, true)
++            if (!started) {
++                started = true
++                nativeStart(nativeHandle)
++            } else {
++                nativeWakeVsync(nativeHandle)
++            }
++        }
++    }
++
++    fun stop() {
++        synchronized(stateLock) {
++            if (destroyed || nativeHandle == 0L) return
++            nativeSetVisible(nativeHandle, false)
++            nativeSetShortcutGrabEnabled(nativeHandle, false)
++            if (started) {
++                started = false
++                nativeStop(nativeHandle)
++            }
++        }
++    }
++
++    fun destroy() {
++        val handleToFree: Long
++        synchronized(stateLock) {
++            if (destroyed) return
++            destroyed = true
++            started = false
++            handleToFree = nativeHandle
++            nativeHandle = 0L
++        }
++        surfaceView.holder.removeCallback(surfaceCallback)
++        surfaceView.setOnTouchListener(null)
++        surfaceView.setOnHoverListener(null)
++        surfaceView.setOnGenericMotionListener(null)
++        surfaceView.setOnCapturedPointerListener(null)
++        if (handleToFree != 0L) {
++            nativeSetSurface(handleToFree, null, 0, 0)
++            nativeDestroy(handleToFree)
++        }
++    }
++
++    fun setInPictureInPicture(inPip: Boolean) {
++        inPictureInPicture = inPip
++    }
++
++    fun setShortcutGrabEnabled(enabled: Boolean) {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h != 0L) {
++            nativeSetShortcutGrabEnabled(h, enabled)
++            nativeWakeVsync(h)
++        }
++    }
++
++    fun sendCutText(text: String) {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h != 0L) {
++            val bytes = text.toByteArray(StandardCharsets.UTF_8)
++            nativeSendClipboardSet(h, bytes)
++        }
++    }
++
++    fun sendUnicodeText(text: CharSequence) {
++        if (text.isEmpty()) return
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h != 0L) {
++            val bytes = text.toString().toByteArray(StandardCharsets.UTF_8)
++            nativeSendImeCommit(h, bytes)
++        }
++    }
++
++    fun sendLinuxKeyCode(linuxCode: Short, down: Boolean) {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h != 0L && linuxCode > 0) {
++            nativeSendUnlockedKeyMouse(
++                h,
++                KIND_KEY,
++                linuxCode.toInt(),
++                if (down) 1 else 0,
++                0f,
++                0f,
++                0f,
++                0f,
++            )
++        }
++    }
++
++    fun sendKeyEvent(event: KeyEvent): Boolean {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h == 0L) return false
++
++        @Suppress("DEPRECATION")
++        if (event.action == KeyEvent.ACTION_MULTIPLE) {
++            val chars = event.characters
++            if (!chars.isNullOrEmpty()) {
++                sendUnicodeText(chars)
++                return true
++            }
++            return false
++        }
++        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) {
++            return false
++        }
++        val state = if (event.action == KeyEvent.ACTION_DOWN) 1 else 0
++        val linuxCode = androidKeyCodeToLinux(event.keyCode)
++        if (linuxCode > 0) {
++            nativeSendUnlockedKeyMouse(h, KIND_KEY, linuxCode, state, 0f, 0f, 0f, 0f)
++            return true
++        }
++        if (state == 1 && event.unicodeChar > 0) {
++            val text = String(Character.toChars(event.unicodeChar))
++            sendUnicodeText(text)
++            return true
++        }
++        return false
++    }
++
++    fun releaseAllKeys() {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h != 0L && lastMouseButtons != 0) {
++            emitMouseButtonDiff(h, 0, 0.5f, 0.5f)
++        }
++        lastMouseButtons = 0
++    }
++
++    @Keep
++    private fun onNativeClipboardNotify(utf8Bytes: ByteArray) {
++        val text = String(utf8Bytes, StandardCharsets.UTF_8)
++        mainHandler.post { onServerCutText(text) }
++    }
++
++    @Keep
++    private fun onNativeHotkey(hotkeyId: Int) {
++        mainHandler.post { onHotkey(hotkeyId) }
++    }
++
++    private fun handleTouchEvent(event: MotionEvent): Boolean {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h == 0L) return false
++        val vw = surfaceView.width
++        val vh = surfaceView.height
++        if (vw <= 0 || vh <= 0) return false
++
++        val isMouseTool =
++            isPointerMotionSource(event) ||
++                (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
++
++        if (!surfaceView.shortcutLockActive || inPictureInPicture || isMouseTool) {
++            val xNorm = (event.x / vw.toFloat()).coerceIn(0f, 1f)
++            val yNorm = (event.y / vh.toFloat()).coerceIn(0f, 1f)
++            if (isMouseTool) {
++                nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), xNorm, yNorm)
++            } else {
++                when (event.actionMasked) {
++                    MotionEvent.ACTION_DOWN -> {
++                        nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                        nativeSendUnlockedKeyMouse(h, KIND_BTN, BTN_LEFT, 1, xNorm, yNorm, 0f, 0f)
++                    }
++                    MotionEvent.ACTION_MOVE -> {
++                        nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                    }
++                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                        nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                        nativeSendUnlockedKeyMouse(h, KIND_BTN, BTN_LEFT, 0, xNorm, yNorm, 0f, 0f)
++                    }
++                }
++            }
++            return true
++        }
++
++        val timeNs = System.nanoTime()
++        when (event.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                val x = (event.getX(0) / vw.toFloat()).coerceIn(0f, 1f)
++                val y = (event.getY(0) / vh.toFloat()).coerceIn(0f, 1f)
++                nativeSendTouchEvent(h, TOUCH_DOWN, event.getPointerId(0), x, y, timeNs)
++                nativeSendTouchEvent(h, TOUCH_FRAME, 0, 0f, 0f, timeNs)
++            }
++            MotionEvent.ACTION_POINTER_DOWN -> {
++                val idx = event.actionIndex
++                val x = (event.getX(idx) / vw.toFloat()).coerceIn(0f, 1f)
++                val y = (event.getY(idx) / vh.toFloat()).coerceIn(0f, 1f)
++                nativeSendTouchEvent(h, TOUCH_DOWN, event.getPointerId(idx), x, y, timeNs)
++                nativeSendTouchEvent(h, TOUCH_FRAME, 0, 0f, 0f, timeNs)
++            }
++            MotionEvent.ACTION_MOVE -> {
++                for (i in 0 until event.pointerCount) {
++                    val x = (event.getX(i) / vw.toFloat()).coerceIn(0f, 1f)
++                    val y = (event.getY(i) / vh.toFloat()).coerceIn(0f, 1f)
++                    nativeSendTouchEvent(h, TOUCH_MOVE, event.getPointerId(i), x, y, timeNs)
++                }
++                nativeSendTouchEvent(h, TOUCH_FRAME, 0, 0f, 0f, timeNs)
++            }
++            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
++                val idx = event.actionIndex
++                val x = (event.getX(idx) / vw.toFloat()).coerceIn(0f, 1f)
++                val y = (event.getY(idx) / vh.toFloat()).coerceIn(0f, 1f)
++                nativeSendTouchEvent(h, TOUCH_UP, event.getPointerId(idx), x, y, timeNs)
++                nativeSendTouchEvent(h, TOUCH_FRAME, 0, 0f, 0f, timeNs)
++            }
++            MotionEvent.ACTION_CANCEL -> {
++                for (i in 0 until event.pointerCount) {
++                    val x = (event.getX(i) / vw.toFloat()).coerceIn(0f, 1f)
++                    val y = (event.getY(i) / vh.toFloat()).coerceIn(0f, 1f)
++                    nativeSendTouchEvent(h, TOUCH_CANCEL, event.getPointerId(i), x, y, timeNs)
++                }
++                nativeSendTouchEvent(h, TOUCH_FRAME, 0, 0f, 0f, timeNs)
++            }
++        }
++        return true
++    }
++
++    private fun handleHoverEvent(event: MotionEvent): Boolean {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h == 0L || !isPointerMotionSource(event)) return false
++        val vw = surfaceView.width
++        val vh = surfaceView.height
++        if (vw <= 0 || vh <= 0) return false
++        val xNorm = (event.x / vw.toFloat()).coerceIn(0f, 1f)
++        val yNorm = (event.y / vh.toFloat()).coerceIn(0f, 1f)
++        nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++        return true
++    }
++
++    private fun handleGenericMotionEvent(event: MotionEvent): Boolean {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h == 0L || !isPointerMotionSource(event)) return false
++        val vw = surfaceView.width
++        val vh = surfaceView.height
++        if (vw <= 0 || vh <= 0) return false
++        val xNorm = (event.x / vw.toFloat()).coerceIn(0f, 1f)
++        val yNorm = (event.y / vh.toFloat()).coerceIn(0f, 1f)
++
++        when (event.actionMasked) {
++            MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE -> {
++                nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                return true
++            }
++            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
++                val linuxBtn = androidButtonToLinux(event.actionButton)
++                val pressed = if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) 1 else 0
++                if (linuxBtn > 0) {
++                    nativeSendUnlockedKeyMouse(h, KIND_BTN, linuxBtn, pressed, xNorm, yNorm, 0f, 0f)
++                }
++                emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), xNorm, yNorm)
++                return true
++            }
++            MotionEvent.ACTION_SCROLL -> {
++                val axisV = -event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 15f
++                val axisH = event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 15f
++                nativeSendUnlockedKeyMouse(h, KIND_SCROLL, 0, 0, xNorm, yNorm, axisV, axisH)
++                return true
++            }
++        }
++        return false
++    }
++
++    private fun handleCapturedPointerEvent(event: MotionEvent): Boolean {
++        val h = synchronized(stateLock) { nativeHandle }
++        if (h == 0L) return false
++        val dx = event.x
++        val dy = event.y
++        when (event.actionMasked) {
++            MotionEvent.ACTION_MOVE -> {
++                if (dx != 0f || dy != 0f) {
++                    nativeSendUnlockedKeyMouse(h, KIND_REL_MOTION, 0, 0, dx, dy, 0f, 0f)
++                }
++                return true
++            }
++            MotionEvent.ACTION_DOWN,
++            MotionEvent.ACTION_UP,
++            MotionEvent.ACTION_BUTTON_PRESS,
++            MotionEvent.ACTION_BUTTON_RELEASE -> {
++                if (dx != 0f || dy != 0f) {
++                    nativeSendUnlockedKeyMouse(h, KIND_REL_MOTION, 0, 0, dx, dy, 0f, 0f)
++                }
++                emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), 0f, 0f)
++                return true
++            }
++            MotionEvent.ACTION_SCROLL -> {
++                val axisV = -event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 15f
++                val axisH = event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 15f
++                nativeSendUnlockedKeyMouse(h, KIND_SCROLL, 0, 0, 0f, 0f, axisV, axisH)
++                return true
++            }
++        }
++        return false
++    }
++
++    private fun emitMouseButtonDiff(h: Long, newMask: Int, xNorm: Float, yNorm: Float) {
++        val diff = newMask xor lastMouseButtons
++        if (diff == 0) return
++        val mappings =
++            arrayOf(
++                BIT_LEFT to BTN_LEFT,
++                BIT_RIGHT to BTN_RIGHT,
++                BIT_MIDDLE to BTN_MIDDLE,
++                BIT_SIDE to BTN_SIDE,
++                BIT_EXTRA to BTN_EXTRA,
++            )
++        for ((bit, linuxBtn) in mappings) {
++            if ((diff and bit) != 0) {
++                val pressed = if ((newMask and bit) != 0) 1 else 0
++                nativeSendUnlockedKeyMouse(h, KIND_BTN, linuxBtn, pressed, xNorm, yNorm, 0f, 0f)
++            }
++        }
++        lastMouseButtons = newMask
++    }
++
++    private fun mapMouseButtons(buttonState: Int): Int {
++        var mask = 0
++        if ((buttonState and MotionEvent.BUTTON_PRIMARY) != 0) mask = mask or BIT_LEFT
++        if ((buttonState and MotionEvent.BUTTON_SECONDARY) != 0) mask = mask or BIT_RIGHT
++        if ((buttonState and MotionEvent.BUTTON_TERTIARY) != 0) mask = mask or BIT_MIDDLE
++        if ((buttonState and MotionEvent.BUTTON_BACK) != 0) mask = mask or BIT_SIDE
++        if ((buttonState and MotionEvent.BUTTON_FORWARD) != 0) mask = mask or BIT_EXTRA
++        return mask
++    }
++
++    private fun androidButtonToLinux(actionButton: Int): Int =
++        when (actionButton) {
++            MotionEvent.BUTTON_PRIMARY -> BTN_LEFT
++            MotionEvent.BUTTON_SECONDARY -> BTN_RIGHT
++            MotionEvent.BUTTON_TERTIARY -> BTN_MIDDLE
++            MotionEvent.BUTTON_BACK -> BTN_SIDE
++            MotionEvent.BUTTON_FORWARD -> BTN_EXTRA
++            else -> 0
++        }
++
++    private fun isPointerMotionSource(event: MotionEvent): Boolean =
++        event.isFromSource(InputDevice.SOURCE_MOUSE) ||
++            event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
++            event.isFromSource(InputDevice.SOURCE_TOUCHPAD) ||
++            event.isFromSource(InputDevice.SOURCE_TRACKBALL)
++
++    private fun androidKeyCodeToLinux(keyCode: Int): Int =
++        when (keyCode) {
++            KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK -> 1
++            KeyEvent.KEYCODE_1 -> 2
++            KeyEvent.KEYCODE_2 -> 3
++            KeyEvent.KEYCODE_3 -> 4
++            KeyEvent.KEYCODE_4 -> 5
++            KeyEvent.KEYCODE_5 -> 6
++            KeyEvent.KEYCODE_6 -> 7
++            KeyEvent.KEYCODE_7 -> 8
++            KeyEvent.KEYCODE_8 -> 9
++            KeyEvent.KEYCODE_9 -> 10
++            KeyEvent.KEYCODE_0 -> 11
++            KeyEvent.KEYCODE_MINUS -> 12
++            KeyEvent.KEYCODE_EQUALS -> 13
++            KeyEvent.KEYCODE_DEL -> 14
++            KeyEvent.KEYCODE_TAB -> 15
++            KeyEvent.KEYCODE_Q -> 16
++            KeyEvent.KEYCODE_W -> 17
++            KeyEvent.KEYCODE_E -> 18
++            KeyEvent.KEYCODE_R -> 19
++            KeyEvent.KEYCODE_T -> 20
++            KeyEvent.KEYCODE_Y -> 21
++            KeyEvent.KEYCODE_U -> 22
++            KeyEvent.KEYCODE_I -> 23
++            KeyEvent.KEYCODE_O -> 24
++            KeyEvent.KEYCODE_P -> 25
++            KeyEvent.KEYCODE_LEFT_BRACKET -> 26
++            KeyEvent.KEYCODE_RIGHT_BRACKET -> 27
++            KeyEvent.KEYCODE_ENTER -> 28
++            KeyEvent.KEYCODE_CTRL_LEFT -> 29
++            KeyEvent.KEYCODE_A -> 30
++            KeyEvent.KEYCODE_S -> 31
++            KeyEvent.KEYCODE_D -> 32
++            KeyEvent.KEYCODE_F -> 33
++            KeyEvent.KEYCODE_G -> 34
++            KeyEvent.KEYCODE_H -> 35
++            KeyEvent.KEYCODE_J -> 36
++            KeyEvent.KEYCODE_K -> 37
++            KeyEvent.KEYCODE_L -> 38
++            KeyEvent.KEYCODE_SEMICOLON -> 39
++            KeyEvent.KEYCODE_APOSTROPHE -> 40
++            KeyEvent.KEYCODE_GRAVE -> 41
++            KeyEvent.KEYCODE_SHIFT_LEFT -> 42
++            KeyEvent.KEYCODE_BACKSLASH -> 43
++            KeyEvent.KEYCODE_Z -> 44
++            KeyEvent.KEYCODE_X -> 45
++            KeyEvent.KEYCODE_C -> 46
++            KeyEvent.KEYCODE_V -> 47
++            KeyEvent.KEYCODE_B -> 48
++            KeyEvent.KEYCODE_N -> 49
++            KeyEvent.KEYCODE_M -> 50
++            KeyEvent.KEYCODE_COMMA -> 51
++            KeyEvent.KEYCODE_PERIOD -> 52
++            KeyEvent.KEYCODE_SLASH -> 53
++            KeyEvent.KEYCODE_SHIFT_RIGHT -> 54
++            KeyEvent.KEYCODE_NUMPAD_MULTIPLY -> 55
++            KeyEvent.KEYCODE_ALT_LEFT -> 56
++            KeyEvent.KEYCODE_SPACE -> 57
++            KeyEvent.KEYCODE_CAPS_LOCK -> 58
++            KeyEvent.KEYCODE_F1 -> 59
++            KeyEvent.KEYCODE_F2 -> 60
++            KeyEvent.KEYCODE_F3 -> 61
++            KeyEvent.KEYCODE_F4 -> 62
++            KeyEvent.KEYCODE_F5 -> 63
++            KeyEvent.KEYCODE_F6 -> 64
++            KeyEvent.KEYCODE_F7 -> 65
++            KeyEvent.KEYCODE_F8 -> 66
++            KeyEvent.KEYCODE_F9 -> 67
++            KeyEvent.KEYCODE_F10 -> 68
++            KeyEvent.KEYCODE_NUM_LOCK -> 69
++            KeyEvent.KEYCODE_SCROLL_LOCK -> 70
++            KeyEvent.KEYCODE_NUMPAD_7 -> 71
++            KeyEvent.KEYCODE_NUMPAD_8 -> 72
++            KeyEvent.KEYCODE_NUMPAD_9 -> 73
++            KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> 74
++            KeyEvent.KEYCODE_NUMPAD_4 -> 75
++            KeyEvent.KEYCODE_NUMPAD_5 -> 76
++            KeyEvent.KEYCODE_NUMPAD_6 -> 77
++            KeyEvent.KEYCODE_NUMPAD_ADD -> 78
++            KeyEvent.KEYCODE_NUMPAD_1 -> 79
++            KeyEvent.KEYCODE_NUMPAD_2 -> 80
++            KeyEvent.KEYCODE_NUMPAD_3 -> 81
++            KeyEvent.KEYCODE_NUMPAD_0 -> 82
++            KeyEvent.KEYCODE_NUMPAD_DOT -> 83
++            KeyEvent.KEYCODE_F11 -> 87
++            KeyEvent.KEYCODE_F12 -> 88
++            KeyEvent.KEYCODE_NUMPAD_ENTER -> 96
++            KeyEvent.KEYCODE_CTRL_RIGHT -> 97
++            KeyEvent.KEYCODE_NUMPAD_DIVIDE -> 98
++            KeyEvent.KEYCODE_SYSRQ -> 99
++            KeyEvent.KEYCODE_ALT_RIGHT -> 100
++            KeyEvent.KEYCODE_MOVE_HOME -> 102
++            KeyEvent.KEYCODE_DPAD_UP -> 103
++            KeyEvent.KEYCODE_PAGE_UP -> 104
++            KeyEvent.KEYCODE_DPAD_LEFT -> 105
++            KeyEvent.KEYCODE_DPAD_RIGHT -> 106
++            KeyEvent.KEYCODE_MOVE_END -> 107
++            KeyEvent.KEYCODE_DPAD_DOWN -> 108
++            KeyEvent.KEYCODE_PAGE_DOWN -> 109
++            KeyEvent.KEYCODE_INSERT -> 110
++            KeyEvent.KEYCODE_FORWARD_DEL -> 111
++            KeyEvent.KEYCODE_NUMPAD_EQUALS -> 117
++            KeyEvent.KEYCODE_BREAK -> 119
++            KeyEvent.KEYCODE_NUMPAD_COMMA -> 121
++            KeyEvent.KEYCODE_META_LEFT -> 125
++            KeyEvent.KEYCODE_META_RIGHT -> 126
++            KeyEvent.KEYCODE_MENU -> 139
++            else -> 0
++        }
++
++    companion object {
++        private const val TAG = "LocalLinuxHwcClient"
++        const val DEFAULT_WIDTH = 3048
++        const val DEFAULT_HEIGHT = 2032
++
++        const val HOTKEY_OS_SWITCH_TO_ANDROID = 1
++        const val HOTKEY_TOGGLE_KEY_LOCK = 2
++        const val HOTKEY_TOGGLE_TOOLBAR = 3
++
++        private const val TOUCH_DOWN = 0
++        private const val TOUCH_MOVE = 1
++        private const val TOUCH_UP = 2
++        private const val TOUCH_CANCEL = 3
++        private const val TOUCH_FRAME = 4
++
++        private const val KIND_KEY = 1
++        private const val KIND_ABS_MOTION = 2
++        private const val KIND_BTN = 3
++        private const val KIND_SCROLL = 4
++        private const val KIND_REL_MOTION = 5
++
++        private const val BTN_LEFT = 0x110
++        private const val BTN_RIGHT = 0x111
++        private const val BTN_MIDDLE = 0x112
++        private const val BTN_SIDE = 0x113
++        private const val BTN_EXTRA = 0x114
++
++        private const val BIT_LEFT = 1 shl 0
++        private const val BIT_RIGHT = 1 shl 1
++        private const val BIT_MIDDLE = 1 shl 2
++        private const val BIT_SIDE = 1 shl 3
++        private const val BIT_EXTRA = 1 shl 4
++
++        init {
++            System.loadLibrary("linux_hwc_jni")
++        }
++
++        @JvmStatic
++        private external fun nativeCreate(
++            callbackObj: LocalLinuxHwcClient,
++            displaySockPath: String,
++            inputSockPath: String,
++        ): Long
++
++        @JvmStatic private external fun nativeStart(handle: Long)
++
++        @JvmStatic private external fun nativeStop(handle: Long)
++
++        @JvmStatic private external fun nativeDestroy(handle: Long)
++
++        @JvmStatic
++        private external fun nativeSetSurface(
++            handle: Long,
++            surface: Surface?,
++            width: Int,
++            height: Int,
++        )
++
++        @JvmStatic
++        private external fun nativeUpdateSurfaceSize(handle: Long, width: Int, height: Int)
++
++        @JvmStatic private external fun nativeSetVisible(handle: Long, visible: Boolean)
++
++        @JvmStatic private external fun nativeWakeVsync(handle: Long)
++
++        @JvmStatic
++        private external fun nativeSetShortcutGrabEnabled(handle: Long, enabled: Boolean)
++
++        @JvmStatic
++        private external fun nativeSendTouchEvent(
++            handle: Long,
++            action: Int,
++            pointerId: Int,
++            xNorm: Float,
++            yNorm: Float,
++            timeNs: Long,
++        ): Boolean
++
++        @JvmStatic
++        private external fun nativeSendClipboardSet(handle: Long, utf8Bytes: ByteArray): Boolean
++
++        @JvmStatic
++        private external fun nativeSendImeCommit(handle: Long, utf8Bytes: ByteArray): Boolean
++
++        @JvmStatic
++        private external fun nativeSendUnlockedKeyMouse(
++            handle: Long,
++            kind: Int,
++            codeOrBtn: Int,
++            state: Int,
++            xNorm: Float,
++            yNorm: Float,
++            axisV: Float,
++            axisH: Float,
++        ): Boolean
++    }
++}
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt b/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
+index 8aefed7..32a2ce2 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/VmLauncherService.kt
+@@ -78,7 +78,37 @@ class VmLauncherService : Service() {
+     private var portNotifier: PortNotifier? = null
+     private var runner: Runner? = null
+     private var handler: Handler? = null
++    private val audioClientLock = Any()
+     @Volatile private var localAudioClient: LocalLinuxAudioClient? = null
++    @Volatile private var localAAudioClient: LocalLinuxAAudioClient? = null
++
++    private fun ensureLocalAudioClient() {
++        val audioSock = File(filesDir, "ipc/audio.sock")
++        synchronized(audioClientLock) {
++            if (audioSock.exists()) {
++                localAudioClient?.stop()
++                localAudioClient = null
++                localAAudioClient =
++                    (localAAudioClient ?: LocalLinuxAAudioClient(audioSock.absolutePath)).also {
++                        it.start()
++                    }
++            } else {
++                localAAudioClient?.destroy()
++                localAAudioClient = null
++                localAudioClient =
++                    (localAudioClient ?: LocalLinuxAudioClient()).also { it.start() }
++            }
++        }
++    }
++
++    private fun stopLocalAudioClients() {
++        synchronized(audioClientLock) {
++            localAAudioClient?.destroy()
++            localAAudioClient = null
++            localAudioClient?.stop()
++            localAudioClient = null
++        }
++    }
+ 
+     interface VmLauncherServiceCallback {
+         fun onVmStart()
+@@ -110,8 +140,7 @@ class VmLauncherService : Service() {
+         if (action == ACTION_ENSURE_LOCAL_AUDIO) {
+             if (!File("/dev/kvm").exists()) {
+                 mainWorkerThread.execute {
+-                    localAudioClient =
+-                        (localAudioClient ?: LocalLinuxAudioClient()).also { it.start() }
++                    ensureLocalAudioClient()
+                 }
+             }
+             return START_NOT_STICKY
+@@ -229,7 +258,7 @@ class VmLauncherService : Service() {
+             bundle.putInt(KEY_TERMINAL_PORT, port)
+             resultReceiver.send(RESULT_TERMINAL_AVAIL, bundle)
+             startDebianServer(ipAddress)
+-            localAudioClient = (localAudioClient ?: LocalLinuxAudioClient()).also { it.start() }
++            ensureLocalAudioClient()
+             return
+         }
+ 
+@@ -501,8 +530,7 @@ class VmLauncherService : Service() {
+ 
+     @WorkerThread
+     private fun doShutdown(resultReceiver: ResultReceiver?) {
+-        localAudioClient?.stop()
+-        localAudioClient = null
++        stopLocalAudioClients()
+         if (runner == null) {
+             resultReceiver?.send(RESULT_SHUTTING_DOWN, null)
+             stopDebianServer()
+@@ -555,8 +583,7 @@ class VmLauncherService : Service() {
+ 
+     override fun onDestroy() {
+         handler = null
+-        localAudioClient?.stop()
+-        localAudioClient = null
++        stopLocalAudioClients()
+         mainWorkerThread.execute({
+             if (runner?.vm?.getStatus() == VirtualMachine.STATUS_RUNNING) {
+                 // TODO(b/431755357): Ensure VM is shutdown before being destroyed.
+diff --git a/android/TerminalApp/jni/linux_aaudio_jni.cpp b/android/TerminalApp/jni/linux_aaudio_jni.cpp
+new file mode 100644
+index 0000000..f80b0cc
+--- /dev/null
++++ b/android/TerminalApp/jni/linux_aaudio_jni.cpp
+@@ -0,0 +1,554 @@
++#define LOG_TAG "LinuxAAudioJni"
++
++#include <aaudio/AAudio.h>
++#include <android/log.h>
++#include <android/sharedmem.h>
++#include <jni.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++
++#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
++#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
++#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
++
++namespace {
++
++constexpr uint32_t kSaudMagic = 0x53415544u;  // 'SAUD'
++constexpr uint32_t kSampleRate = 48000;
++constexpr uint32_t kChannels = 2;
++constexpr uint32_t kCapacityFrames = 8192;
++constexpr size_t kHeaderBytes = 4096;
++constexpr size_t kRingBytes = kCapacityFrames * kChannels * sizeof(float);  // 65536
++constexpr size_t kTotalShmBytes = kHeaderBytes + kRingBytes;              // 69632
++constexpr uint64_t kMaxStartLeadFrames = 2048;
++
++struct ShwcAudioRingHeader {
++    uint32_t magic;
++    uint32_t sample_rate;
++    uint32_t channels;
++    uint32_t capacity_frames;
++    std::atomic<uint64_t> write_pos;
++    std::atomic<uint64_t> read_pos;
++    std::atomic<uint32_t> active;
++};
++static_assert(sizeof(ShwcAudioRingHeader) <= kHeaderBytes, "Header exceeds 4096 bytes");
++static_assert(std::atomic<uint64_t>::is_always_lock_free, "64-bit atomic must be lock-free");
++static_assert(std::atomic<uint32_t>::is_always_lock_free, "32-bit atomic must be lock-free");
++
++int ConnectUnixSocket(const std::string& path) {
++    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) {
++        errno = EINVAL;
++        return -1;
++    }
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        return -1;
++    }
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    memcpy(addr.sun_path, path.c_str(), path.size() + 1);
++    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        int saved = errno;
++        close(fd);
++        errno = saved;
++        return -1;
++    }
++    return fd;
++}
++
++bool SendShmFd(int sock_fd, int shm_fd) {
++    uint8_t byte = 0;
++    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
++    char cmsg_buf[CMSG_SPACE(sizeof(int))] = {};
++    struct msghdr msg {};
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = cmsg_buf;
++    msg.msg_controllen = sizeof(cmsg_buf);
++
++    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
++    cmsg->cmsg_level = SOL_SOCKET;
++    cmsg->cmsg_type = SCM_RIGHTS;
++    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++    memcpy(CMSG_DATA(cmsg), &shm_fd, sizeof(int));
++
++    ssize_t n = -1;
++    do {
++        n = sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
++    } while (n < 0 && errno == EINTR);
++    return n == 1;
++}
++
++class AAudioBridgeClient {
++public:
++    explicit AAudioBridgeClient(std::string sock_path) : sock_path_(std::move(sock_path)) {}
++
++    ~AAudioBridgeClient() {
++        Stop();
++        CloseStream();
++        if (shm_base_ != nullptr && shm_base_ != MAP_FAILED) {
++            munmap(shm_base_, kTotalShmBytes);
++            shm_base_ = nullptr;
++            hdr_ = nullptr;
++            ring_ = nullptr;
++        }
++        if (shm_fd_ >= 0) {
++            close(shm_fd_);
++            shm_fd_ = -1;
++        }
++        if (quit_eventfd_ >= 0) {
++            close(quit_eventfd_);
++            quit_eventfd_ = -1;
++        }
++        if (reopen_eventfd_ >= 0) {
++            close(reopen_eventfd_);
++            reopen_eventfd_ = -1;
++        }
++    }
++
++    bool Init() {
++        quit_eventfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++        reopen_eventfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++        if (quit_eventfd_ < 0 || reopen_eventfd_ < 0) {
++            ALOGE("eventfd failed: %s", strerror(errno));
++            return false;
++        }
++
++        shm_fd_ = ASharedMemory_create("sheng_aaudio_ring", kTotalShmBytes);
++        if (shm_fd_ < 0) {
++            ALOGE("ASharedMemory_create(sheng_aaudio_ring) failed");
++            return false;
++        }
++        void* mapped = mmap(nullptr, kTotalShmBytes, PROT_READ | PROT_WRITE, MAP_SHARED,
++                            shm_fd_, 0);
++        if (mapped == MAP_FAILED) {
++            ALOGE("mmap(sheng_aaudio_ring) failed: %s", strerror(errno));
++            return false;
++        }
++        memset(mapped, 0, kTotalShmBytes);
++        shm_base_ = static_cast<uint8_t*>(mapped);
++        hdr_ = new (shm_base_) ShwcAudioRingHeader();
++        hdr_->magic = kSaudMagic;
++        hdr_->sample_rate = kSampleRate;
++        hdr_->channels = kChannels;
++        hdr_->capacity_frames = kCapacityFrames;
++        hdr_->write_pos.store(0, std::memory_order_relaxed);
++        hdr_->read_pos.store(0, std::memory_order_relaxed);
++        hdr_->active.store(0, std::memory_order_release);
++        ring_ = reinterpret_cast<float*>(shm_base_ + kHeaderBytes);
++        return true;
++    }
++
++    void Start() {
++        if (running_.exchange(true)) {
++            return;
++        }
++        uint64_t val = 0;
++        while (read(quit_eventfd_, &val, sizeof(val)) > 0) {
++        }
++        while (read(reopen_eventfd_, &val, sizeof(val)) > 0) {
++        }
++        worker_ = std::thread(&AAudioBridgeClient::RunLoop, this);
++    }
++
++    void Stop() {
++        if (!running_.exchange(false)) {
++            return;
++        }
++        playback_enabled_.store(false, std::memory_order_release);
++        uint64_t one = 1;
++        if (quit_eventfd_ >= 0) {
++            ssize_t ignored = write(quit_eventfd_, &one, sizeof(one));
++            (void)ignored;
++        }
++        {
++            std::lock_guard<std::mutex> lk(sock_mutex_);
++            if (sock_fd_ >= 0) {
++                shutdown(sock_fd_, SHUT_RDWR);
++            }
++        }
++        if (worker_.joinable()) {
++            worker_.join();
++        }
++        CloseStream();
++    }
++
++private:
++    static aaudio_data_callback_result_t DataCallback(AAudioStream* /* stream */, void* user_data,
++                                                      void* audio_data, int32_t num_frames) {
++        auto* self = static_cast<AAudioBridgeClient*>(user_data);
++        return self->OnData(static_cast<float*>(audio_data), num_frames);
++    }
++
++    static void ErrorCallback(AAudioStream* /* stream */, void* user_data,
++                              aaudio_result_t error) {
++        auto* self = static_cast<AAudioBridgeClient*>(user_data);
++        ALOGW("AAudio error callback: %s (%d)", AAudio_convertResultToText(error), error);
++        self->reopen_needed_.store(true, std::memory_order_release);
++        if (self->reopen_eventfd_ >= 0) {
++            uint64_t one = 1;
++            ssize_t ignored = write(self->reopen_eventfd_, &one, sizeof(one));
++            (void)ignored;
++        }
++    }
++
++    aaudio_data_callback_result_t OnData(float* out, int32_t num_frames) {
++        if (num_frames <= 0) {
++            return AAUDIO_CALLBACK_RESULT_CONTINUE;
++        }
++        const size_t total_samples = static_cast<size_t>(num_frames) * kChannels;
++        if (!playback_enabled_.load(std::memory_order_acquire) || !hdr_ || !ring_) {
++            memset(out, 0, total_samples * sizeof(float));
++            return AAUDIO_CALLBACK_RESULT_CONTINUE;
++        }
++
++        uint64_t w = hdr_->write_pos.load(std::memory_order_acquire);
++        uint64_t r = hdr_->read_pos.load(std::memory_order_relaxed);
++
++        // Guard against corrupt or overflowing positions cleanly without locking.
++        if (r > w) {
++            r = w;
++        } else if (w - r > kCapacityFrames) {
++            r = w - (kCapacityFrames / 2);
++        }
++
++        uint64_t avail = w - r;
++        uint32_t to_copy = static_cast<uint32_t>(
++                std::min<uint64_t>(avail, static_cast<uint64_t>(num_frames)));
++
++        if (to_copy > 0) {
++            uint32_t idx = static_cast<uint32_t>(r % kCapacityFrames);
++            uint32_t first_frames = std::min<uint32_t>(to_copy, kCapacityFrames - idx);
++            memcpy(out, ring_ + static_cast<size_t>(idx) * kChannels,
++                   static_cast<size_t>(first_frames) * kChannels * sizeof(float));
++            uint32_t second_frames = to_copy - first_frames;
++            if (second_frames > 0) {
++                memcpy(out + static_cast<size_t>(first_frames) * kChannels, ring_,
++                       static_cast<size_t>(second_frames) * kChannels * sizeof(float));
++            }
++            hdr_->read_pos.store(r + to_copy, std::memory_order_release);
++        }
++
++        if (to_copy < static_cast<uint32_t>(num_frames)) {
++            size_t tail_frames = static_cast<size_t>(num_frames) - to_copy;
++            memset(out + static_cast<size_t>(to_copy) * kChannels, 0,
++                   tail_frames * kChannels * sizeof(float));
++        }
++
++        return AAUDIO_CALLBACK_RESULT_CONTINUE;
++    }
++
++    bool OpenStreamLocked() {
++        if (stream_) {
++            return true;
++        }
++        AAudioStreamBuilder* builder = nullptr;
++        aaudio_result_t rc = AAudio_createStreamBuilder(&builder);
++        if (rc != AAUDIO_OK || !builder) {
++            ALOGE("AAudio_createStreamBuilder failed: %s", AAudio_convertResultToText(rc));
++            return false;
++        }
++
++        AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
++        AAudioStreamBuilder_setSampleRate(builder, static_cast<int32_t>(kSampleRate));
++        AAudioStreamBuilder_setChannelCount(builder, static_cast<int32_t>(kChannels));
++        AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
++        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
++        AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
++        AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_MEDIA);
++        AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
++        AAudioStreamBuilder_setDataCallback(builder, &AAudioBridgeClient::DataCallback, this);
++        AAudioStreamBuilder_setErrorCallback(builder, &AAudioBridgeClient::ErrorCallback, this);
++
++        AAudioStream* s = nullptr;
++        rc = AAudioStreamBuilder_openStream(builder, &s);
++        AAudioStreamBuilder_delete(builder);
++        if (rc != AAUDIO_OK || !s) {
++            ALOGE("AAudioStreamBuilder_openStream failed: %s", AAudio_convertResultToText(rc));
++            return false;
++        }
++
++        stream_ = s;
++        ALOGI("Opened AAudio LOW_LATENCY stream: rate=%d ch=%d burst=%d cap=%d",
++              AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s),
++              AAudioStream_getFramesPerBurst(s), AAudioStream_getBufferCapacityInFrames(s));
++        return true;
++    }
++
++    void CloseStream() {
++        std::lock_guard<std::mutex> lk(stream_mutex_);
++        if (stream_) {
++            AAudioStream_requestStop(stream_);
++            AAudioStream_close(stream_);
++            stream_ = nullptr;
++        }
++        stream_started_ = false;
++    }
++
++    void HandlePlayCommand() {
++        if (hdr_) {
++            uint64_t w = hdr_->write_pos.load(std::memory_order_acquire);
++            uint64_t r = hdr_->read_pos.load(std::memory_order_acquire);
++            if (r > w || (w - r) > kMaxStartLeadFrames) {
++                uint64_t new_r = (w > 512) ? (w - 512) : 0;
++                hdr_->read_pos.store(new_r, std::memory_order_release);
++            }
++        }
++        playback_enabled_.store(true, std::memory_order_release);
++
++        std::lock_guard<std::mutex> lk(stream_mutex_);
++        if (!stream_ && !OpenStreamLocked()) {
++            return;
++        }
++        if (!stream_started_) {
++            aaudio_result_t rc = AAudioStream_requestStart(stream_);
++            if (rc == AAUDIO_OK) {
++                stream_started_ = true;
++            } else {
++                ALOGW("AAudioStream_requestStart failed: %s", AAudio_convertResultToText(rc));
++            }
++        }
++    }
++
++    void HandlePauseCommand() {
++        playback_enabled_.store(false, std::memory_order_release);
++        std::lock_guard<std::mutex> lk(stream_mutex_);
++        if (stream_ && stream_started_) {
++            aaudio_result_t rc = AAudioStream_requestPause(stream_);
++            if (rc != AAUDIO_OK) {
++                ALOGW("AAudioStream_requestPause rc=%s", AAudio_convertResultToText(rc));
++            }
++            stream_started_ = false;
++        }
++    }
++
++    void HandleReopenIfNeeded() {
++        if (!reopen_needed_.exchange(false, std::memory_order_acq_rel)) {
++            return;
++        }
++        CloseStream();
++        if (playback_enabled_.load(std::memory_order_acquire)) {
++            std::lock_guard<std::mutex> lk(stream_mutex_);
++            if (OpenStreamLocked()) {
++                if (AAudioStream_requestStart(stream_) == AAUDIO_OK) {
++                    stream_started_ = true;
++                }
++            }
++        }
++    }
++
++    static uint64_t MonotonicNowMs() {
++        struct timespec ts {};
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
++               static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
++    }
++
++    bool WaitQuitTimeout(int timeout_ms) {
++        struct pollfd pfd = {.fd = quit_eventfd_, .events = POLLIN, .revents = 0};
++        int r = poll(&pfd, 1, timeout_ms);
++        return r > 0 && (pfd.revents & POLLIN);
++    }
++
++    bool WaitBackoff(int* backoff_ms, int min_ms, int max_ms, bool healthy_session) {
++        if (healthy_session) {
++            *backoff_ms = min_ms;
++        }
++        const int wait_ms = *backoff_ms;
++        if (!healthy_session) {
++            *backoff_ms = std::min(*backoff_ms * 2, max_ms);
++        }
++        return WaitQuitTimeout(wait_ms);
++    }
++
++    void RunLoop() {
++        constexpr int kMinBackoffMs = 200;
++        constexpr int kMaxBackoffMs = 2000;
++        constexpr uint64_t kHealthySessionMs = 2000;
++        int backoff_ms = kMinBackoffMs;
++        uint32_t fail_streak = 0;
++
++        while (running_.load(std::memory_order_acquire)) {
++            int fd = ConnectUnixSocket(sock_path_);
++            if (fd < 0) {
++                if (WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
++                    break;
++                }
++                continue;
++            }
++
++            if (!SendShmFd(fd, shm_fd_)) {
++                if (fail_streak == 0 || (fail_streak % 10) == 0) {
++                    ALOGW("Failed sending audio shm fd: %s", strerror(errno));
++                }
++                fail_streak++;
++                close(fd);
++                if (WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
++                    break;
++                }
++                continue;
++            }
++            const uint64_t connected_ms = MonotonicNowMs();
++            if (fail_streak == 0 || (fail_streak % 10) == 0) {
++                ALOGI("Connected to audio.sock and sent 69632B sheng_aaudio_ring");
++            }
++
++            {
++                std::lock_guard<std::mutex> lk(sock_mutex_);
++                sock_fd_ = fd;
++            }
++
++            if (hdr_ && hdr_->active.load(std::memory_order_acquire) != 0) {
++                HandlePlayCommand();
++            }
++
++            while (running_.load(std::memory_order_acquire)) {
++                HandleReopenIfNeeded();
++
++                struct pollfd pfds[3] = {
++                        {.fd = fd, .events = POLLIN, .revents = 0},
++                        {.fd = reopen_eventfd_, .events = POLLIN, .revents = 0},
++                        {.fd = quit_eventfd_, .events = POLLIN, .revents = 0},
++                };
++                int pr = poll(pfds, 3, -1);
++                if (pr < 0) {
++                    if (errno == EINTR) continue;
++                    break;
++                }
++                if (pfds[2].revents & POLLIN) {
++                    break;
++                }
++                if (pfds[1].revents & POLLIN) {
++                    uint64_t val = 0;
++                    while (read(reopen_eventfd_, &val, sizeof(val)) > 0) {
++                    }
++                    HandleReopenIfNeeded();
++                }
++                if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
++                    uint8_t cmd = 0;
++                    ssize_t n = recv(fd, &cmd, 1, 0);
++                    if (n <= 0) {
++                        if (n < 0 && errno == EINTR) continue;
++                        break;
++                    }
++                    if (cmd == 'P') {
++                        HandlePlayCommand();
++                    } else if (cmd == 'S') {
++                        HandlePauseCommand();
++                    }
++                }
++            }
++
++            HandlePauseCommand();
++            {
++                std::lock_guard<std::mutex> lk(sock_mutex_);
++                if (sock_fd_ == fd) {
++                    sock_fd_ = -1;
++                }
++            }
++            close(fd);
++            const uint64_t elapsed_ms = MonotonicNowMs() - connected_ms;
++            const bool healthy = elapsed_ms >= kHealthySessionMs;
++            if (healthy) {
++                fail_streak = 0;
++            } else {
++                fail_streak++;
++            }
++            if (healthy || fail_streak == 1 || (fail_streak % 10) == 0) {
++                ALOGI("Disconnected from audio.sock (session=%llums, streak=%u, retry=%dms)",
++                      static_cast<unsigned long long>(elapsed_ms), fail_streak, backoff_ms);
++            }
++            if (WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, healthy)) {
++                break;
++            }
++        }
++    }
++
++    std::string sock_path_;
++    int quit_eventfd_ = -1;
++    int reopen_eventfd_ = -1;
++    int shm_fd_ = -1;
++    uint8_t* shm_base_ = nullptr;
++    ShwcAudioRingHeader* hdr_ = nullptr;
++    float* ring_ = nullptr;
++
++    std::atomic<bool> running_{false};
++    std::atomic<bool> playback_enabled_{false};
++    std::atomic<bool> reopen_needed_{false};
++
++    std::mutex sock_mutex_;
++    int sock_fd_ = -1;
++
++    std::mutex stream_mutex_;
++    AAudioStream* stream_ = nullptr;
++    bool stream_started_ = false;
++
++    std::thread worker_;
++};
++
++std::string JStringToStd(JNIEnv* env, jstring str) {
++    if (!str) return {};
++    const char* chars = env->GetStringUTFChars(str, nullptr);
++    if (!chars) return {};
++    std::string out(chars);
++    env->ReleaseStringUTFChars(str, chars);
++    return out;
++}
++
++}  // namespace
++
++extern "C" {
++
++JNIEXPORT jlong JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxAAudioClient_nativeCreate(
++        JNIEnv* env, jobject /* clazz */, jstring audio_sock_path) {
++    auto client = std::make_unique<AAudioBridgeClient>(JStringToStd(env, audio_sock_path));
++    if (!client->Init()) {
++        return 0;
++    }
++    return reinterpret_cast<jlong>(client.release());
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxAAudioClient_nativeStart(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
++    if (handle != 0) {
++        reinterpret_cast<AAudioBridgeClient*>(handle)->Start();
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxAAudioClient_nativeStop(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
++    if (handle != 0) {
++        reinterpret_cast<AAudioBridgeClient*>(handle)->Stop();
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxAAudioClient_nativeDestroy(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
++    if (handle != 0) {
++        delete reinterpret_cast<AAudioBridgeClient*>(handle);
++    }
++}
++
++}  // extern "C"
+diff --git a/android/TerminalApp/jni/linux_hwc_jni.cpp b/android/TerminalApp/jni/linux_hwc_jni.cpp
+new file mode 100644
+index 0000000..77a4e8e
+--- /dev/null
++++ b/android/TerminalApp/jni/linux_hwc_jni.cpp
+@@ -0,0 +1,1535 @@
++#define LOG_TAG "LinuxHwcJni"
++
++#include <android/choreographer.h>
++#include <android/data_space.h>
++#include <android/hardware_buffer.h>
++#include <android/log.h>
++#include <android/looper.h>
++#include <android/native_window.h>
++#include <android/native_window_jni.h>
++#include <android/sharedmem.h>
++#include <android/surface_control.h>
++#include <jni.h>
++#include <vndk/hardware_buffer.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/system_properties.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
++#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
++#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
++
++namespace {
++
++constexpr uint32_t kShwcMagic = 0x53485743u;  // 'SHWC'
++constexpr uint32_t kWidth = 3048;
++constexpr uint32_t kHeight = 2032;
++constexpr uint32_t kSlotCount = 3;
++constexpr uint32_t kRefreshMhz = 144000;
++constexpr uint32_t kScaleX1000 = 1333;
++constexpr uint64_t kDefaultPeriodNs = 6944444ULL;
++
++constexpr uint32_t kDrmFormatXbgr8888 = 0x34324258u;
++constexpr uint32_t kDrmFormatAbgr8888 = 0x34324241u;
++constexpr uint64_t kDrmModLinear = 0ULL;
++constexpr uint64_t kDrmModQcomCompressed = 0x0500000000000001ULL;
++
++constexpr int32_t kQtiPrivateHandleMagic = 0x676d736d;  // 'gmsm'
++constexpr uint32_t kQtiPrivFlagsUbwcAligned = 0x08000000u;
++
++constexpr uint16_t kTypeSwapchainInit = 1;
++constexpr uint16_t kTypeReleaseSlot = 2;
++constexpr uint16_t kTypeTouchEvent = 3;
++constexpr uint16_t kTypeClipboardSet = 4;
++constexpr uint16_t kTypeImeCommit = 5;
++constexpr uint16_t kTypeUnlockedKeyMouse = 6;
++constexpr uint16_t kTypePresentFrame = 101;
++constexpr uint16_t kTypeClipboardNotify = 102;
++
++constexpr uint64_t kVsyncIdlePauseNs = 500000000ULL;      // 500ms
++constexpr uint64_t kFrameRateVoteDropNs = 1000000000ULL;  // 1000ms
++constexpr size_t kVsyncShmSize = 4096;
++constexpr size_t kMaxPayloadBytes = 4u * 1024u * 1024u;
++constexpr int kMaxAncillaryFds = 8;
++
++struct ShwcMsgHeader {
++    uint32_t magic;
++    uint16_t type;
++    uint16_t fd_count;
++    uint32_t payload_len;
++};
++static_assert(sizeof(ShwcMsgHeader) == 12, "ShwcMsgHeader size mismatch");
++
++struct ShwcSlotDesc {
++    uint32_t stride_bytes;
++    uint32_t offset_bytes;
++    uint64_t drm_modifier;
++};
++static_assert(sizeof(ShwcSlotDesc) == 16, "ShwcSlotDesc size mismatch");
++
++struct ShwcSwapchainInit {
++    uint32_t width;
++    uint32_t height;
++    uint32_t drm_format;
++    uint32_t slot_count;
++    uint32_t refresh_mhz;
++    uint32_t scale_x1000;
++    ShwcSlotDesc slots[kSlotCount];
++};
++static_assert(sizeof(ShwcSwapchainInit) == 72, "ShwcSwapchainInit size mismatch");
++
++struct ShwcPresentFrame {
++    uint32_t slot_index;
++    int32_t dmg_x;
++    int32_t dmg_y;
++    int32_t dmg_w;
++    int32_t dmg_h;
++};
++static_assert(sizeof(ShwcPresentFrame) == 20, "ShwcPresentFrame size mismatch");
++
++struct ShwcReleaseSlot {
++    uint32_t slot_index;
++};
++static_assert(sizeof(ShwcReleaseSlot) == 4, "ShwcReleaseSlot size mismatch");
++
++struct ShwcTouchEvent {
++    uint32_t action;
++    int32_t pointer_id;
++    float x_norm;
++    float y_norm;
++    uint64_t time_ns;
++};
++static_assert(sizeof(ShwcTouchEvent) == 24, "ShwcTouchEvent size mismatch");
++
++struct ShwcUnlockedKeyMouse {
++    uint32_t kind;
++    int32_t code_or_btn;
++    int32_t state;
++    float x_norm;
++    float y_norm;
++    float axis_v;
++    float axis_h;
++};
++static_assert(sizeof(ShwcUnlockedKeyMouse) == 28, "ShwcUnlockedKeyMouse size mismatch");
++
++struct ShwcVsyncShm {
++    std::atomic<uint64_t> frame_time_ns;
++    std::atomic<uint64_t> period_ns;
++    std::atomic<uint64_t> seq;
++    std::atomic<uint32_t> display_visible;
++};
++static_assert(sizeof(ShwcVsyncShm) <= kVsyncShmSize, "ShwcVsyncShm exceeds page");
++
++struct MuxControlMsg {
++    uint8_t grab_enable;
++    uint8_t reserved[3];
++};
++static_assert(sizeof(MuxControlMsg) == 4, "MuxControlMsg size mismatch");
++
++struct MuxHotkeyEvent {
++    uint32_t hotkey_id;
++};
++static_assert(sizeof(MuxHotkeyEvent) == 4, "MuxHotkeyEvent size mismatch");
++
++uint64_t MonotonicNowNs() {
++    struct timespec ts {};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
++           static_cast<uint64_t>(ts.tv_nsec);
++}
++
++void CloseFdSafe(int* fd) {
++    if (*fd >= 0) {
++        close(*fd);
++        *fd = -1;
++    }
++}
++
++void CloseFds(std::vector<int>& fds) {
++    for (int fd : fds) {
++        if (fd >= 0) {
++            close(fd);
++        }
++    }
++    fds.clear();
++}
++
++int ConnectUnixSocket(const std::string& path) {
++    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) {
++        errno = EINVAL;
++        return -1;
++    }
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        return -1;
++    }
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    memcpy(addr.sun_path, path.c_str(), path.size() + 1);
++    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        int saved = errno;
++        close(fd);
++        errno = saved;
++        return -1;
++    }
++    return fd;
++}
++
++bool SendAllMsg(int fd, const void* hdr, size_t hdr_len, const void* payload,
++                size_t payload_len, const int* fds, size_t fd_count) {
++    if (fd < 0) {
++        return false;
++    }
++    struct iovec iov[2];
++    size_t iov_cnt = 0;
++    if (hdr && hdr_len > 0) {
++        iov[iov_cnt].iov_base = const_cast<void*>(hdr);
++        iov[iov_cnt].iov_len = hdr_len;
++        iov_cnt++;
++    }
++    if (payload && payload_len > 0) {
++        iov[iov_cnt].iov_base = const_cast<void*>(payload);
++        iov[iov_cnt].iov_len = payload_len;
++        iov_cnt++;
++    }
++    if (iov_cnt == 0) {
++        return true;
++    }
++
++    char cmsg_buf[CMSG_SPACE(sizeof(int) * kMaxAncillaryFds)] = {};
++    struct msghdr msg {};
++    msg.msg_iov = iov;
++    msg.msg_iovlen = iov_cnt;
++    if (fds && fd_count > 0) {
++        if (fd_count > kMaxAncillaryFds) {
++            return false;
++        }
++        msg.msg_control = cmsg_buf;
++        msg.msg_controllen = CMSG_SPACE(sizeof(int) * fd_count);
++        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
++        cmsg->cmsg_level = SOL_SOCKET;
++        cmsg->cmsg_type = SCM_RIGHTS;
++        cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fd_count);
++        memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * fd_count);
++    }
++
++    // Send first chunk (including any SCM_RIGHTS fds), then finish remaining bytes.
++    ssize_t sent = -1;
++    do {
++        sent = sendmsg(fd, &msg, MSG_NOSIGNAL);
++    } while (sent < 0 && errno == EINTR);
++    if (sent <= 0) {
++        return false;
++    }
++
++    size_t remaining_skip = static_cast<size_t>(sent);
++    for (size_t i = 0; i < iov_cnt; ++i) {
++        const uint8_t* ptr = static_cast<const uint8_t*>(iov[i].iov_base);
++        size_t len = iov[i].iov_len;
++        if (remaining_skip >= len) {
++            remaining_skip -= len;
++            continue;
++        }
++        ptr += remaining_skip;
++        len -= remaining_skip;
++        remaining_skip = 0;
++        while (len > 0) {
++            ssize_t n = send(fd, ptr, len, MSG_NOSIGNAL);
++            if (n < 0) {
++                if (errno == EINTR) {
++                    continue;
++                }
++                return false;
++            }
++            if (n == 0) {
++                return false;
++            }
++            ptr += n;
++            len -= static_cast<size_t>(n);
++        }
++    }
++    return true;
++}
++
++bool RecvExactWithFds(int fd, int wake_fd, void* buf, size_t len, std::vector<int>& out_fds) {
++    uint8_t* dst = static_cast<uint8_t*>(buf);
++    size_t got = 0;
++    while (got < len) {
++        struct pollfd pfds[2] = {
++                {.fd = fd, .events = POLLIN, .revents = 0},
++                {.fd = wake_fd, .events = POLLIN, .revents = 0},
++        };
++        int pr = poll(pfds, 2, -1);
++        if (pr < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            return false;
++        }
++        if (pfds[1].revents & POLLIN) {
++            return false;
++        }
++        if (!(pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
++            continue;
++        }
++
++        char cmsg_buf[CMSG_SPACE(sizeof(int) * kMaxAncillaryFds)] = {};
++        struct iovec iov = {
++                .iov_base = dst + got,
++                .iov_len = len - got,
++        };
++        struct msghdr msg {};
++        msg.msg_iov = &iov;
++        msg.msg_iovlen = 1;
++        msg.msg_control = cmsg_buf;
++        msg.msg_controllen = sizeof(cmsg_buf);
++
++        ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            return false;
++        }
++        if (n == 0) {
++            for (struct cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr;
++                 cm = CMSG_NXTHDR(&msg, cm)) {
++                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
++                    size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++                    const int* rfds = reinterpret_cast<const int*>(CMSG_DATA(cm));
++                    for (size_t i = 0; i < cnt; ++i) {
++                        if (rfds[i] >= 0) close(rfds[i]);
++                    }
++                }
++            }
++            return false;
++        }
++        for (struct cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr;
++             cm = CMSG_NXTHDR(&msg, cm)) {
++            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
++                size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++                const int* rfds = reinterpret_cast<const int*>(CMSG_DATA(cm));
++                for (size_t i = 0; i < cnt; ++i) {
++                    if (rfds[i] >= 0) {
++                        out_fds.push_back(rfds[i]);
++                    }
++                }
++            }
++        }
++        got += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool WaitWithWake(int wake_fd, int timeout_ms) {
++    struct pollfd pfd = {.fd = wake_fd, .events = POLLIN, .revents = 0};
++    int r = poll(&pfd, 1, timeout_ms);
++    if (r > 0 && (pfd.revents & POLLIN)) {
++        return false;
++    }
++    return true;
++}
++
++class JniEnvScope {
++public:
++    explicit JniEnvScope(JavaVM* vm) : vm_(vm) {
++        if (!vm_) return;
++        jint st = vm_->GetEnv(reinterpret_cast<void**>(&env_), JNI_VERSION_1_6);
++        if (st == JNI_EDETACHED) {
++            if (vm_->AttachCurrentThread(&env_, nullptr) == JNI_OK) {
++                attached_ = true;
++            } else {
++                env_ = nullptr;
++            }
++        }
++    }
++    ~JniEnvScope() {
++        if (attached_ && vm_) {
++            vm_->DetachCurrentThread();
++        }
++    }
++    JNIEnv* env() const { return env_; }
++
++private:
++    JavaVM* vm_ = nullptr;
++    JNIEnv* env_ = nullptr;
++    bool attached_ = false;
++};
++
++struct SwapchainSlot {
++    AHardwareBuffer* ahb = nullptr;
++    int dmabuf_fd = -1;
++    uint32_t stride_bytes = 0;
++    uint32_t offset_bytes = 0;
++    uint64_t drm_modifier = 0;
++};
++
++struct SurfaceControlHolder {
++    ANativeWindow* anw = nullptr;
++    ASurfaceControl* sc = nullptr;
++    int32_t dst_w = kWidth;
++    int32_t dst_h = kHeight;
++    int32_t active_slot = -1;
++    bool voted_144 = false;
++
++    ~SurfaceControlHolder() {
++        if (sc) {
++            ASurfaceControl_release(sc);
++            sc = nullptr;
++        }
++        if (anw) {
++            ANativeWindow_release(anw);
++            anw = nullptr;
++        }
++    }
++};
++
++class HwcClient;
++
++struct OnCompleteCtx {
++    std::weak_ptr<HwcClient> client;
++    std::shared_ptr<SurfaceControlHolder> sc_holder;
++    uint64_t session_id = 0;
++    int32_t released_slot = -1;
++};
++
++class HwcClient : public std::enable_shared_from_this<HwcClient> {
++public:
++    HwcClient(JavaVM* jvm, jobject callback_global_ref, jmethodID on_clip_mid,
++              jmethodID on_hotkey_mid, std::string display_sock_path,
++              std::string input_sock_path)
++        : jvm_(jvm),
++          callback_ref_(callback_global_ref),
++          on_clip_mid_(on_clip_mid),
++          on_hotkey_mid_(on_hotkey_mid),
++          display_sock_path_(std::move(display_sock_path)),
++          input_sock_path_(std::move(input_sock_path)) {}
++
++    ~HwcClient() {
++        Stop();
++        ReleaseSwapchain();
++        CloseFdSafe(&vsync_eventfd_);
++        if (vsync_shm_ != nullptr && vsync_shm_ != MAP_FAILED) {
++            munmap(vsync_shm_, kVsyncShmSize);
++            vsync_shm_ = nullptr;
++        }
++        CloseFdSafe(&vsync_shm_fd_);
++        CloseFdSafe(&quit_eventfd_);
++        if (callback_ref_ && jvm_) {
++            JniEnvScope scope(jvm_);
++            if (scope.env()) {
++                scope.env()->DeleteGlobalRef(callback_ref_);
++            }
++            callback_ref_ = nullptr;
++        }
++    }
++
++    bool InitResources() {
++        quit_eventfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++        if (quit_eventfd_ < 0) {
++            ALOGE("eventfd(quit) failed: %s", strerror(errno));
++            return false;
++        }
++
++        vsync_shm_fd_ = ASharedMemory_create("sheng_vsync", kVsyncShmSize);
++        if (vsync_shm_fd_ < 0) {
++            ALOGE("ASharedMemory_create(sheng_vsync) failed");
++            return false;
++        }
++        void* mapped = mmap(nullptr, kVsyncShmSize, PROT_READ | PROT_WRITE, MAP_SHARED,
++                            vsync_shm_fd_, 0);
++        if (mapped == MAP_FAILED) {
++            ALOGE("mmap(sheng_vsync) failed: %s", strerror(errno));
++            return false;
++        }
++        memset(mapped, 0, kVsyncShmSize);
++        vsync_shm_ = new (mapped) ShwcVsyncShm();
++        vsync_shm_->frame_time_ns.store(MonotonicNowNs(), std::memory_order_relaxed);
++        vsync_shm_->period_ns.store(kDefaultPeriodNs, std::memory_order_relaxed);
++        vsync_shm_->seq.store(0, std::memory_order_relaxed);
++        vsync_shm_->display_visible.store(0, std::memory_order_release);
++
++        vsync_eventfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++        if (vsync_eventfd_ < 0) {
++            ALOGE("eventfd(vsync) failed: %s", strerror(errno));
++            return false;
++        }
++
++        if (!AllocateSwapchain()) {
++            return false;
++        }
++        return true;
++    }
++
++    void Start() {
++        if (running_.exchange(true)) {
++            return;
++        }
++        uint64_t val = 0;
++        while (read(quit_eventfd_, &val, sizeof(val)) > 0) {
++        }
++        last_activity_ns_.store(MonotonicNowNs(), std::memory_order_release);
++        choreo_thread_ = std::thread([self = shared_from_this()]() { self->ChoreographerLoop(); });
++        display_thread_ = std::thread([self = shared_from_this()]() { self->DisplayLoop(); });
++        input_thread_ = std::thread([self = shared_from_this()]() { self->InputMuxLoop(); });
++    }
++
++    void Stop() {
++        if (!running_.exchange(false)) {
++            return;
++        }
++        uint64_t one = 1;
++        if (quit_eventfd_ >= 0) {
++            ssize_t ignored = write(quit_eventfd_, &one, sizeof(one));
++            (void)ignored;
++        }
++        {
++            std::lock_guard<std::mutex> lk(display_fd_mutex_);
++            if (display_fd_ >= 0) {
++                shutdown(display_fd_, SHUT_RDWR);
++            }
++        }
++        {
++            std::lock_guard<std::mutex> lk(input_fd_mutex_);
++            if (input_fd_ >= 0) {
++                shutdown(input_fd_, SHUT_RDWR);
++            }
++        }
++        {
++            std::lock_guard<std::mutex> lk(looper_mutex_);
++            if (looper_) {
++                ALooper_wake(looper_);
++            }
++        }
++        if (choreo_thread_.joinable()) {
++            choreo_thread_.join();
++        }
++        if (display_thread_.joinable()) {
++            display_thread_.join();
++        }
++        if (input_thread_.joinable()) {
++            input_thread_.join();
++        }
++    }
++
++    void SetSurface(JNIEnv* env, jobject surface_obj, int32_t width, int32_t height) {
++        std::shared_ptr<SurfaceControlHolder> old_holder;
++        std::shared_ptr<SurfaceControlHolder> new_holder;
++        int32_t old_slot = -1;
++        uint64_t sid = current_session_id_.load(std::memory_order_acquire);
++
++        if (surface_obj != nullptr) {
++            ANativeWindow* anw = ANativeWindow_fromSurface(env, surface_obj);
++            if (!anw) {
++                ALOGE("ANativeWindow_fromSurface returned null");
++                return;
++            }
++            ASurfaceControl* sc =
++                    ASurfaceControl_createFromWindow(anw, "ShengLinuxWaylandHwc");
++            if (!sc) {
++                ALOGE("ASurfaceControl_createFromWindow failed");
++                ANativeWindow_release(anw);
++                return;
++            }
++            new_holder = std::make_shared<SurfaceControlHolder>();
++            new_holder->anw = anw;
++            new_holder->sc = sc;
++            new_holder->dst_w = width > 0 ? width : ANativeWindow_getWidth(anw);
++            new_holder->dst_h = height > 0 ? height : ANativeWindow_getHeight(anw);
++            if (new_holder->dst_w <= 0) new_holder->dst_w = kWidth;
++            if (new_holder->dst_h <= 0) new_holder->dst_h = kHeight;
++        }
++
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            old_holder = std::move(sc_holder_);
++            if (old_holder) {
++                old_slot = old_holder->active_slot;
++                old_holder->active_slot = -1;
++            }
++            sc_holder_ = new_holder;
++        }
++
++        if (old_holder && old_holder->sc) {
++            ASurfaceTransaction* tx = ASurfaceTransaction_create();
++            ASurfaceTransaction_setVisibility(tx, old_holder->sc,
++                                              ASURFACE_TRANSACTION_VISIBILITY_HIDE);
++            ASurfaceTransaction_reparent(tx, old_holder->sc, nullptr);
++            if (old_slot >= 0) {
++                auto* ctx = new OnCompleteCtx{weak_from_this(), old_holder, sid, old_slot};
++                ASurfaceTransaction_setOnComplete(tx, ctx, &HwcClient::OnTransactionComplete);
++            }
++            ASurfaceTransaction_apply(tx);
++            ASurfaceTransaction_delete(tx);
++        }
++
++        UpdateVsyncVisibilityLocked();
++        if (new_holder) {
++            WakeVsync();
++        }
++    }
++
++    void UpdateSurfaceSize(int32_t width, int32_t height) {
++        if (width <= 0 || height <= 0) {
++            return;
++        }
++        std::shared_ptr<SurfaceControlHolder> holder;
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (!sc_holder_ || !sc_holder_->sc) {
++                return;
++            }
++            sc_holder_->dst_w = width;
++            sc_holder_->dst_h = height;
++            if (sc_holder_->active_slot < 0) {
++                return;
++            }
++            holder = sc_holder_;
++        }
++        ASurfaceTransaction* tx = ASurfaceTransaction_create();
++        ARect src{0, 0, static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)};
++        ARect dst{0, 0, width, height};
++        ASurfaceTransaction_setGeometry(tx, holder->sc, src, dst, ANATIVEWINDOW_TRANSFORM_IDENTITY);
++        ASurfaceTransaction_apply(tx);
++        ASurfaceTransaction_delete(tx);
++        WakeVsync();
++    }
++
++    void SetVisible(bool visible) {
++        visible_.store(visible, std::memory_order_release);
++        UpdateVsyncVisibilityLocked();
++        if (visible) {
++            WakeVsync();
++        }
++    }
++
++    void WakeVsync() {
++        last_activity_ns_.store(MonotonicNowNs(), std::memory_order_release);
++        if (vsync_eventfd_ >= 0 && vsync_shm_ &&
++            vsync_shm_->display_visible.load(std::memory_order_acquire) != 0) {
++            vsync_shm_->frame_time_ns.store(MonotonicNowNs(), std::memory_order_release);
++            uint64_t one = 1;
++            ssize_t ignored = write(vsync_eventfd_, &one, sizeof(one));
++            (void)ignored;
++        }
++        std::lock_guard<std::mutex> lk(looper_mutex_);
++        if (looper_) {
++            ALooper_wake(looper_);
++        }
++    }
++
++    void SetShortcutGrabEnabled(bool enabled) {
++        grab_enabled_.store(enabled ? 1 : 0, std::memory_order_release);
++        SendMuxGrabState();
++    }
++
++    bool SendTouchEvent(uint32_t action, int32_t pointer_id, float x_norm, float y_norm,
++                        uint64_t time_ns) {
++        WakeVsync();
++        ShwcTouchEvent ev{
++                .action = action,
++                .pointer_id = pointer_id,
++                .x_norm = x_norm,
++                .y_norm = y_norm,
++                .time_ns = time_ns,
++        };
++        return SendDisplayPacket(kTypeTouchEvent, &ev, sizeof(ev), nullptr, 0);
++    }
++
++    bool SendClipboardSet(const uint8_t* data, size_t len) {
++        return SendDisplayPacket(kTypeClipboardSet, data, len, nullptr, 0);
++    }
++
++    bool SendImeCommit(const uint8_t* data, size_t len) {
++        WakeVsync();
++        return SendDisplayPacket(kTypeImeCommit, data, len, nullptr, 0);
++    }
++
++    bool SendUnlockedKeyMouse(uint32_t kind, int32_t code_or_btn, int32_t state,
++                              float x_norm, float y_norm, float axis_v, float axis_h) {
++        WakeVsync();
++        ShwcUnlockedKeyMouse pkt{
++                .kind = kind,
++                .code_or_btn = code_or_btn,
++                .state = state,
++                .x_norm = x_norm,
++                .y_norm = y_norm,
++                .axis_v = axis_v,
++                .axis_h = axis_h,
++        };
++        return SendDisplayPacket(kTypeUnlockedKeyMouse, &pkt, sizeof(pkt), nullptr, 0);
++    }
++
++private:
++    bool AllocateSwapchain() {
++        char prop_buf[PROP_VALUE_MAX] = {};
++        int prop_len = __system_property_get("persist.sheng.hwc.linear", prop_buf);
++        bool force_linear = (prop_len > 0 && strcmp(prop_buf, "1") == 0);
++
++        uint64_t base_usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
++                              AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                              AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
++        uint64_t ubwc_usage = base_usage | AHARDWAREBUFFER_USAGE_VENDOR_0;
++
++        uint32_t chosen_format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM;
++        uint64_t chosen_usage = force_linear ? base_usage : ubwc_usage;
++
++        for (uint32_t i = 0; i < kSlotCount; ++i) {
++            AHardwareBuffer_Desc desc{};
++            desc.width = kWidth;
++            desc.height = kHeight;
++            desc.layers = 1;
++            desc.format = chosen_format;
++            desc.usage = chosen_usage;
++
++            AHardwareBuffer* ahb = nullptr;
++            int rc = AHardwareBuffer_allocate(&desc, &ahb);
++            if (rc != 0 && !force_linear && i == 0) {
++                ALOGW("AHardwareBuffer_allocate RGBX+UBWC rc=%d, retrying base usage", rc);
++                chosen_usage = base_usage;
++                desc.usage = chosen_usage;
++                rc = AHardwareBuffer_allocate(&desc, &ahb);
++            }
++            if (rc != 0 && i == 0 && chosen_format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM) {
++                ALOGW("AHardwareBuffer_allocate RGBX failed rc=%d, falling back to RGBA", rc);
++                chosen_format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++                chosen_usage = force_linear ? base_usage : ubwc_usage;
++                desc.format = chosen_format;
++                desc.usage = chosen_usage;
++                rc = AHardwareBuffer_allocate(&desc, &ahb);
++                if (rc != 0 && !force_linear) {
++                    chosen_usage = base_usage;
++                    desc.usage = chosen_usage;
++                    rc = AHardwareBuffer_allocate(&desc, &ahb);
++                }
++            }
++            if (rc != 0 || !ahb) {
++                ALOGE("AHardwareBuffer_allocate slot %u failed rc=%d", i, rc);
++                ReleaseSwapchain();
++                return false;
++            }
++
++            AHardwareBuffer_Desc actual{};
++            AHardwareBuffer_describe(ahb, &actual);
++            const native_handle_t* nh = AHardwareBuffer_getNativeHandle(ahb);
++            if (!nh || nh->numFds < 1 || nh->data[0] < 0) {
++                ALOGE("AHardwareBuffer slot %u missing valid native dmabuf handle", i);
++                AHardwareBuffer_release(ahb);
++                ReleaseSwapchain();
++                return false;
++            }
++
++            bool is_ubwc = false;
++            uint32_t qti_flags = 0;
++            uint32_t qti_aligned_w = 0;
++            if (nh->numInts >= 8 && nh->data[nh->numFds + 0] == kQtiPrivateHandleMagic) {
++                qti_flags = static_cast<uint32_t>(nh->data[nh->numFds + 1]);
++                qti_aligned_w = static_cast<uint32_t>(nh->data[nh->numFds + 2]);
++                is_ubwc = !force_linear && ((qti_flags & kQtiPrivFlagsUbwcAligned) != 0);
++            } else {
++                ALOGW("Slot %u native handle non-QTI magic=0x%x numFds=%d numInts=%d", i,
++                      nh->numInts > 0 ? nh->data[nh->numFds] : 0, nh->numFds, nh->numInts);
++            }
++
++            off_t dmabuf_size = lseek(nh->data[0], 0, SEEK_END);
++            uint32_t stride_bytes = actual.stride * 4u;
++            uint64_t drm_modifier = is_ubwc ? kDrmModQcomCompressed : kDrmModLinear;
++
++            slots_[i].ahb = ahb;
++            slots_[i].dmabuf_fd = nh->data[0];
++            slots_[i].stride_bytes = stride_bytes;
++            slots_[i].offset_bytes = 0;
++            slots_[i].drm_modifier = drm_modifier;
++
++            ALOGI("Swapchain slot %u: %ux%u fmt=0x%x stride=%u (%uB) qtiW=%u flags=0x%x "
++                  "ubwc=%d mod=0x%llx dmabuf_size=%lld",
++                  i, actual.width, actual.height, actual.format, actual.stride, stride_bytes,
++                  qti_aligned_w, qti_flags, is_ubwc ? 1 : 0,
++                  static_cast<unsigned long long>(drm_modifier),
++                  static_cast<long long>(dmabuf_size));
++        }
++
++        swapchain_drm_format_ = (chosen_format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM)
++                                        ? kDrmFormatXbgr8888
++                                        : kDrmFormatAbgr8888;
++        return true;
++    }
++
++    void ReleaseSwapchain() {
++        for (uint32_t i = 0; i < kSlotCount; ++i) {
++            if (slots_[i].ahb) {
++                AHardwareBuffer_release(slots_[i].ahb);
++                slots_[i].ahb = nullptr;
++            }
++            slots_[i].dmabuf_fd = -1;
++        }
++    }
++
++    void UpdateVsyncVisibilityLocked() {
++        bool has_surface = false;
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            has_surface = (sc_holder_ != nullptr && sc_holder_->sc != nullptr);
++        }
++        uint32_t vis = (visible_.load(std::memory_order_acquire) && has_surface) ? 1u : 0u;
++        if (vsync_shm_) {
++            vsync_shm_->display_visible.store(vis, std::memory_order_release);
++        }
++    }
++
++    bool SendDisplayPacket(uint16_t type, const void* payload, size_t payload_len,
++                           const int* fds, size_t fd_count) {
++        int fd = -1;
++        {
++            std::lock_guard<std::mutex> lk(display_fd_mutex_);
++            fd = display_fd_;
++        }
++        if (fd < 0) {
++            return false;
++        }
++        ShwcMsgHeader hdr{
++                .magic = kShwcMagic,
++                .type = type,
++                .fd_count = static_cast<uint16_t>(fd_count),
++                .payload_len = static_cast<uint32_t>(payload_len),
++        };
++        std::lock_guard<std::mutex> send_lk(display_send_mutex_);
++        std::lock_guard<std::mutex> fd_lk(display_fd_mutex_);
++        if (display_fd_ < 0 || display_fd_ != fd) {
++            return false;
++        }
++        return SendAllMsg(display_fd_, &hdr, sizeof(hdr), payload, payload_len, fds, fd_count);
++    }
++
++    bool SendSwapchainInit(int fd) {
++        ShwcSwapchainInit init{};
++        init.width = kWidth;
++        init.height = kHeight;
++        init.drm_format = swapchain_drm_format_;
++        init.slot_count = kSlotCount;
++        init.refresh_mhz = kRefreshMhz;
++        init.scale_x1000 = kScaleX1000;
++        int fds[5] = {
++                slots_[0].dmabuf_fd, slots_[1].dmabuf_fd, slots_[2].dmabuf_fd,
++                vsync_shm_fd_,       vsync_eventfd_,
++        };
++        for (uint32_t i = 0; i < kSlotCount; ++i) {
++            init.slots[i].stride_bytes = slots_[i].stride_bytes;
++            init.slots[i].offset_bytes = slots_[i].offset_bytes;
++            init.slots[i].drm_modifier = slots_[i].drm_modifier;
++        }
++        ShwcMsgHeader hdr{
++                .magic = kShwcMagic,
++                .type = kTypeSwapchainInit,
++                .fd_count = 5,
++                .payload_len = sizeof(init),
++        };
++        std::lock_guard<std::mutex> send_lk(display_send_mutex_);
++        return SendAllMsg(fd, &hdr, sizeof(hdr), &init, sizeof(init), fds, 5);
++    }
++
++    void SendReleaseSlot(uint64_t session_id, uint32_t slot_index, int release_fence_fd) {
++        if (session_id != current_session_id_.load(std::memory_order_acquire)) {
++            CloseFdSafe(&release_fence_fd);
++            return;
++        }
++        ShwcReleaseSlot rel{.slot_index = slot_index};
++        int fds[1] = {release_fence_fd};
++        size_t fd_cnt = (release_fence_fd >= 0) ? 1u : 0u;
++        SendDisplayPacket(kTypeReleaseSlot, &rel, sizeof(rel), fd_cnt ? fds : nullptr, fd_cnt);
++        CloseFdSafe(&release_fence_fd);
++    }
++
++    static void OnTransactionComplete(void* context, ASurfaceTransactionStats* stats) {
++        auto* ctx = static_cast<OnCompleteCtx*>(context);
++        if (!ctx) return;
++        int fence_fd = -1;
++        if (ctx->released_slot >= 0 && ctx->sc_holder && ctx->sc_holder->sc) {
++            fence_fd = ASurfaceTransactionStats_getPreviousReleaseFenceFd(
++                    stats, ctx->sc_holder->sc);
++        }
++        if (auto client = ctx->client.lock()) {
++            if (ctx->released_slot >= 0) {
++                client->SendReleaseSlot(ctx->session_id,
++                                        static_cast<uint32_t>(ctx->released_slot), fence_fd);
++                fence_fd = -1;
++            }
++        }
++        CloseFdSafe(&fence_fd);
++        delete ctx;
++    }
++
++    void HandlePresentFrame(uint64_t session_id, const ShwcPresentFrame& pkt, int render_fence_fd) {
++        if (pkt.slot_index >= kSlotCount) {
++            ALOGE("Invalid slot_index %u in TYPE_PRESENT_FRAME", pkt.slot_index);
++            CloseFdSafe(&render_fence_fd);
++            return;
++        }
++
++        last_activity_ns_.store(MonotonicNowNs(), std::memory_order_release);
++
++        std::shared_ptr<SurfaceControlHolder> holder;
++        int32_t prev_slot = -1;
++        int32_t dst_w = kWidth;
++        int32_t dst_h = kHeight;
++        bool need_vote_144 = false;
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (visible_.load(std::memory_order_acquire) && sc_holder_ && sc_holder_->sc) {
++                holder = sc_holder_;
++                prev_slot = holder->active_slot;
++                holder->active_slot = static_cast<int32_t>(pkt.slot_index);
++                dst_w = holder->dst_w;
++                dst_h = holder->dst_h;
++                if (!holder->voted_144) {
++                    holder->voted_144 = true;
++                    need_vote_144 = true;
++                }
++            }
++        }
++
++        if (!holder) {
++            CloseFdSafe(&render_fence_fd);
++            SendReleaseSlot(session_id, pkt.slot_index, -1);
++            return;
++        }
++
++        ASurfaceTransaction* tx = ASurfaceTransaction_create();
++        ASurfaceTransaction_setVisibility(tx, holder->sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
++        ASurfaceTransaction_setBufferTransparency(tx, holder->sc,
++                                                  ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
++        ASurfaceTransaction_setBufferDataSpace(tx, holder->sc, ADATASPACE_SRGB);
++
++        ARect src{0, 0, static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)};
++        ARect dst{0, 0, dst_w, dst_h};
++        ASurfaceTransaction_setGeometry(tx, holder->sc, src, dst, ANATIVEWINDOW_TRANSFORM_IDENTITY);
++        ASurfaceTransaction_setBuffer(tx, holder->sc, slots_[pkt.slot_index].ahb, render_fence_fd);
++        // ASurfaceTransaction_setBuffer takes ownership of render_fence_fd.
++
++        if (pkt.dmg_w > 0 && pkt.dmg_h > 0) {
++            int32_t l = std::max<int32_t>(0, pkt.dmg_x);
++            int32_t t = std::max<int32_t>(0, pkt.dmg_y);
++            int32_t r = std::min<int32_t>(static_cast<int32_t>(kWidth), pkt.dmg_x + pkt.dmg_w);
++            int32_t b = std::min<int32_t>(static_cast<int32_t>(kHeight), pkt.dmg_y + pkt.dmg_h);
++            if (r > l && b > t) {
++                ARect dmg{l, t, r, b};
++                ASurfaceTransaction_setDamageRegion(tx, holder->sc, &dmg, 1);
++            } else {
++                ASurfaceTransaction_setDamageRegion(tx, holder->sc, nullptr, 0);
++            }
++        } else {
++            ASurfaceTransaction_setDamageRegion(tx, holder->sc, nullptr, 0);
++        }
++
++        if (need_vote_144) {
++            ASurfaceTransaction_setFrameRate(tx, holder->sc, 144.0f,
++                                             ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
++        }
++
++        auto* ctx = new OnCompleteCtx{weak_from_this(), holder, session_id, prev_slot};
++        ASurfaceTransaction_setOnComplete(tx, ctx, &HwcClient::OnTransactionComplete);
++        ASurfaceTransaction_apply(tx);
++        ASurfaceTransaction_delete(tx);
++
++        // Re-arm Choreographer / wake looper only if it had gone idle.
++        if (!choreo_armed_.load(std::memory_order_acquire)) {
++            std::lock_guard<std::mutex> lk(looper_mutex_);
++            if (looper_) {
++                ALooper_wake(looper_);
++            }
++        }
++    }
++
++    void DropFrameRateVoteIfIdle() {
++        std::shared_ptr<SurfaceControlHolder> holder;
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (sc_holder_ && sc_holder_->sc && sc_holder_->voted_144) {
++                sc_holder_->voted_144 = false;
++                holder = sc_holder_;
++            }
++        }
++        if (!holder) {
++            return;
++        }
++        ASurfaceTransaction* tx = ASurfaceTransaction_create();
++        ASurfaceTransaction_setFrameRate(tx, holder->sc, 0.0f,
++                                         ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
++        ASurfaceTransaction_apply(tx);
++        ASurfaceTransaction_delete(tx);
++    }
++
++    void NotifyClipboardJava(const std::vector<uint8_t>& bytes) {
++        if (!jvm_ || !callback_ref_ || !on_clip_mid_) return;
++        JniEnvScope scope(jvm_);
++        JNIEnv* env = scope.env();
++        if (!env) return;
++        jsize len = static_cast<jsize>(bytes.size());
++        jbyteArray arr = env->NewByteArray(len);
++        if (!arr) return;
++        if (len > 0) {
++            env->SetByteArrayRegion(arr, 0, len, reinterpret_cast<const jbyte*>(bytes.data()));
++        }
++        env->CallVoidMethod(callback_ref_, on_clip_mid_, arr);
++        if (env->ExceptionCheck()) {
++            env->ExceptionClear();
++        }
++        env->DeleteLocalRef(arr);
++    }
++
++    void NotifyHotkeyJava(uint32_t hotkey_id) {
++        if (!jvm_ || !callback_ref_ || !on_hotkey_mid_) return;
++        JniEnvScope scope(jvm_);
++        JNIEnv* env = scope.env();
++        if (!env) return;
++        env->CallVoidMethod(callback_ref_, on_hotkey_mid_, static_cast<jint>(hotkey_id));
++        if (env->ExceptionCheck()) {
++            env->ExceptionClear();
++        }
++    }
++
++    bool WaitBackoff(int* backoff_ms, int min_ms, int max_ms, bool healthy_session) {
++        if (healthy_session) {
++            *backoff_ms = min_ms;
++        }
++        const int wait_ms = *backoff_ms;
++        if (!healthy_session) {
++            *backoff_ms = std::min(*backoff_ms * 2, max_ms);
++        }
++        return WaitWithWake(quit_eventfd_, wait_ms);
++    }
++
++    void DisplayLoop() {
++        constexpr int kMinBackoffMs = 150;
++        constexpr int kMaxBackoffMs = 1500;
++        constexpr uint64_t kHealthySessionNs = 2000000000ULL;
++        int backoff_ms = kMinBackoffMs;
++        uint32_t fail_streak = 0;
++
++        while (running_.load(std::memory_order_acquire)) {
++            int fd = ConnectUnixSocket(display_sock_path_);
++            if (fd < 0) {
++                if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
++                    break;
++                }
++                continue;
++            }
++            if (fail_streak == 0 || (fail_streak % 10) == 0) {
++                ALOGI("Connected to display.sock");
++            }
++
++            if (!SendSwapchainInit(fd)) {
++                if (fail_streak == 0 || (fail_streak % 10) == 0) {
++                    ALOGW("Failed sending TYPE_SWAPCHAIN_INIT: %s", strerror(errno));
++                }
++                fail_streak++;
++                close(fd);
++                if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
++                    break;
++                }
++                continue;
++            }
++
++            const uint64_t connected_ns = MonotonicNowNs();
++            uint64_t sid = current_session_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
++            {
++                std::lock_guard<std::mutex> lk(display_fd_mutex_);
++                display_fd_ = fd;
++            }
++            display_connected_.store(true, std::memory_order_release);
++            {
++                std::lock_guard<std::mutex> lk(surface_mutex_);
++                if (sc_holder_) {
++                    sc_holder_->active_slot = -1;
++                }
++            }
++            WakeVsync();
++
++            while (running_.load(std::memory_order_acquire)) {
++                ShwcMsgHeader hdr{};
++                std::vector<int> fds;
++                if (!RecvExactWithFds(fd, quit_eventfd_, &hdr, sizeof(hdr), fds)) {
++                    CloseFds(fds);
++                    break;
++                }
++                if (hdr.magic != kShwcMagic || hdr.payload_len > kMaxPayloadBytes) {
++                    ALOGE("Bad display.sock header magic=0x%x len=%u", hdr.magic, hdr.payload_len);
++                    CloseFds(fds);
++                    break;
++                }
++                std::vector<uint8_t> payload(hdr.payload_len);
++                if (hdr.payload_len > 0 &&
++                    !RecvExactWithFds(fd, quit_eventfd_, payload.data(), hdr.payload_len, fds)) {
++                    CloseFds(fds);
++                    break;
++                }
++
++                if (hdr.type == kTypePresentFrame && payload.size() == sizeof(ShwcPresentFrame)) {
++                    ShwcPresentFrame pkt{};
++                    memcpy(&pkt, payload.data(), sizeof(pkt));
++                    int fence_fd = -1;
++                    if (!fds.empty()) {
++                        fence_fd = fds[0];
++                        for (size_t i = 1; i < fds.size(); ++i) {
++                            if (fds[i] >= 0) close(fds[i]);
++                        }
++                    }
++                    HandlePresentFrame(sid, pkt, fence_fd);
++                } else if (hdr.type == kTypeClipboardNotify) {
++                    CloseFds(fds);
++                    NotifyClipboardJava(payload);
++                } else {
++                    CloseFds(fds);
++                }
++            }
++
++            display_connected_.store(false, std::memory_order_release);
++            {
++                std::lock_guard<std::mutex> lk(display_fd_mutex_);
++                if (display_fd_ == fd) {
++                    display_fd_ = -1;
++                }
++            }
++            close(fd);
++            const uint64_t elapsed_ns = MonotonicNowNs() - connected_ns;
++            const bool healthy = elapsed_ns >= kHealthySessionNs;
++            if (healthy) {
++                fail_streak = 0;
++            } else {
++                fail_streak++;
++            }
++            if (healthy || fail_streak == 1 || (fail_streak % 10) == 0) {
++                ALOGI("Disconnected from display.sock (session=%llums, streak=%u)",
++                      static_cast<unsigned long long>(elapsed_ns / 1000000ULL), fail_streak);
++            }
++            if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, healthy)) {
++                break;
++            }
++        }
++    }
++
++    bool SendMuxGrabState() {
++        int fd = -1;
++        {
++            std::lock_guard<std::mutex> lk(input_fd_mutex_);
++            fd = input_fd_;
++        }
++        if (fd < 0) {
++            return false;
++        }
++        MuxControlMsg msg{};
++        msg.grab_enable = grab_enabled_.load(std::memory_order_acquire);
++        std::lock_guard<std::mutex> send_lk(input_send_mutex_);
++        std::lock_guard<std::mutex> fd_lk(input_fd_mutex_);
++        if (input_fd_ < 0 || input_fd_ != fd) {
++            return false;
++        }
++        return SendAllMsg(fd, &msg, sizeof(msg), nullptr, 0, nullptr, 0);
++    }
++
++    void InputMuxLoop() {
++        constexpr int kMinBackoffMs = 200;
++        constexpr int kMaxBackoffMs = 2000;
++        constexpr uint64_t kHealthySessionNs = 2000000000ULL;
++        int backoff_ms = kMinBackoffMs;
++        uint32_t fail_streak = 0;
++
++        while (running_.load(std::memory_order_acquire)) {
++            int fd = ConnectUnixSocket(input_sock_path_);
++            if (fd < 0) {
++                if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
++                    break;
++                }
++                continue;
++            }
++
++            uint8_t role = 'A';
++            MuxControlMsg init_ctrl{};
++            init_ctrl.grab_enable = grab_enabled_.load(std::memory_order_acquire);
++            if (!SendAllMsg(fd, &role, 1, &init_ctrl, sizeof(init_ctrl), nullptr, 0)) {
++                fail_streak++;
++                close(fd);
++                if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
++                    break;
++                }
++                continue;
++            }
++            const uint64_t connected_ns = MonotonicNowNs();
++            if (fail_streak == 0 || (fail_streak % 10) == 0) {
++                ALOGI("Connected to input.sock as 'A' (grab=%u)", init_ctrl.grab_enable);
++            }
++
++            {
++                std::lock_guard<std::mutex> lk(input_fd_mutex_);
++                input_fd_ = fd;
++            }
++
++            while (running_.load(std::memory_order_acquire)) {
++                MuxHotkeyEvent ev{};
++                std::vector<int> unused_fds;
++                if (!RecvExactWithFds(fd, quit_eventfd_, &ev, sizeof(ev), unused_fds)) {
++                    CloseFds(unused_fds);
++                    break;
++                }
++                CloseFds(unused_fds);
++                if (ev.hotkey_id != 0) {
++                    NotifyHotkeyJava(ev.hotkey_id);
++                }
++            }
++
++            {
++                std::lock_guard<std::mutex> lk(input_fd_mutex_);
++                if (input_fd_ == fd) {
++                    input_fd_ = -1;
++                }
++            }
++            close(fd);
++            const uint64_t elapsed_ns = MonotonicNowNs() - connected_ns;
++            const bool healthy = elapsed_ns >= kHealthySessionNs;
++            if (healthy) {
++                fail_streak = 0;
++            } else {
++                fail_streak++;
++            }
++            if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, healthy)) {
++                break;
++            }
++        }
++    }
++
++    static void OnRefreshRateChanged(int64_t vsync_period_ns, void* data) {
++        auto* self = static_cast<HwcClient*>(data);
++        if (self && self->vsync_shm_ && vsync_period_ns > 0) {
++            self->vsync_shm_->period_ns.store(static_cast<uint64_t>(vsync_period_ns),
++                                              std::memory_order_release);
++        }
++    }
++
++    static void OnChoreographerFrame(int64_t frame_time_ns, void* data) {
++        auto* self = static_cast<HwcClient*>(data);
++        if (!self) return;
++        self->HandleChoreographerTick(frame_time_ns);
++    }
++
++    void HandleChoreographerTick(int64_t frame_time_ns) {
++        if (!running_.load(std::memory_order_acquire)) {
++            choreo_armed_.store(false, std::memory_order_release);
++            return;
++        }
++        bool vis = (vsync_shm_ && vsync_shm_->display_visible.load(std::memory_order_acquire) != 0);
++        if (vis && vsync_shm_) {
++            vsync_shm_->frame_time_ns.store(static_cast<uint64_t>(frame_time_ns),
++                                            std::memory_order_release);
++            vsync_shm_->seq.fetch_add(1, std::memory_order_acq_rel);
++            if (vsync_eventfd_ >= 0) {
++                uint64_t one = 1;
++                ssize_t ignored = write(vsync_eventfd_, &one, sizeof(one));
++                (void)ignored;
++            }
++        }
++
++        uint64_t now = MonotonicNowNs();
++        uint64_t idle_ns = now - last_activity_ns_.load(std::memory_order_acquire);
++        if (vis && display_connected_.load(std::memory_order_acquire) &&
++            idle_ns <= kVsyncIdlePauseNs && choreographer_) {
++            AChoreographer_postFrameCallback64(choreographer_, &HwcClient::OnChoreographerFrame,
++                                               this);
++        } else {
++            choreo_armed_.store(false, std::memory_order_release);
++        }
++    }
++
++    void ChoreographerLoop() {
++        ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
++        {
++            std::lock_guard<std::mutex> lk(looper_mutex_);
++            looper_ = looper;
++        }
++        choreographer_ = AChoreographer_getInstance();
++        if (choreographer_) {
++            AChoreographer_registerRefreshRateCallback(choreographer_,
++                                                       &HwcClient::OnRefreshRateChanged, this);
++        }
++
++        while (running_.load(std::memory_order_acquire)) {
++            bool vis = (vsync_shm_ &&
++                        vsync_shm_->display_visible.load(std::memory_order_acquire) != 0);
++            uint64_t now = MonotonicNowNs();
++            uint64_t idle_ns = now - last_activity_ns_.load(std::memory_order_acquire);
++
++            if (vis && display_connected_.load(std::memory_order_acquire) && choreographer_ &&
++                idle_ns <= kVsyncIdlePauseNs && !choreo_armed_.exchange(true)) {
++                AChoreographer_postFrameCallback64(choreographer_,
++                                                   &HwcClient::OnChoreographerFrame, this);
++            }
++
++            if (idle_ns >= kFrameRateVoteDropNs) {
++                DropFrameRateVoteIfIdle();
++            }
++
++            int timeout_ms = -1;
++            if (choreo_armed_.load(std::memory_order_acquire)) {
++                timeout_ms = 250;
++            } else {
++                bool has_vote = false;
++                {
++                    std::lock_guard<std::mutex> lk(surface_mutex_);
++                    has_vote = (sc_holder_ && sc_holder_->voted_144);
++                }
++                if (has_vote && idle_ns < kFrameRateVoteDropNs) {
++                    uint64_t rem_ms = (kFrameRateVoteDropNs - idle_ns) / 1000000ULL + 10ULL;
++                    timeout_ms = static_cast<int>(std::min<uint64_t>(rem_ms, 1000ULL));
++                }
++            }
++
++            ALooper_pollOnce(timeout_ms, nullptr, nullptr, nullptr);
++        }
++
++        if (choreographer_) {
++            AChoreographer_unregisterRefreshRateCallback(choreographer_,
++                                                         &HwcClient::OnRefreshRateChanged, this);
++            choreographer_ = nullptr;
++        }
++        {
++            std::lock_guard<std::mutex> lk(looper_mutex_);
++            looper_ = nullptr;
++        }
++    }
++
++    JavaVM* jvm_ = nullptr;
++    jobject callback_ref_ = nullptr;
++    jmethodID on_clip_mid_ = nullptr;
++    jmethodID on_hotkey_mid_ = nullptr;
++    std::string display_sock_path_;
++    std::string input_sock_path_;
++
++    int quit_eventfd_ = -1;
++    int vsync_shm_fd_ = -1;
++    int vsync_eventfd_ = -1;
++    ShwcVsyncShm* vsync_shm_ = nullptr;
++
++    SwapchainSlot slots_[kSlotCount];
++    uint32_t swapchain_drm_format_ = kDrmFormatXbgr8888;
++
++    std::atomic<bool> running_{false};
++    std::atomic<bool> visible_{false};
++    std::atomic<bool> display_connected_{false};
++    std::atomic<bool> choreo_armed_{false};
++    std::atomic<uint8_t> grab_enabled_{0};
++    std::atomic<uint64_t> last_activity_ns_{0};
++    std::atomic<uint64_t> current_session_id_{0};
++
++    std::mutex surface_mutex_;
++    std::shared_ptr<SurfaceControlHolder> sc_holder_;
++
++    std::mutex display_fd_mutex_;
++    std::mutex display_send_mutex_;
++    int display_fd_ = -1;
++
++    std::mutex input_fd_mutex_;
++    std::mutex input_send_mutex_;
++    int input_fd_ = -1;
++
++    std::mutex looper_mutex_;
++    ALooper* looper_ = nullptr;
++    AChoreographer* choreographer_ = nullptr;
++
++    std::thread choreo_thread_;
++    std::thread display_thread_;
++    std::thread input_thread_;
++};
++
++struct HwcJniHandle {
++    std::shared_ptr<HwcClient> client;
++};
++
++std::shared_ptr<HwcClient> FromHandle(jlong handle) {
++    if (handle == 0) return nullptr;
++    return reinterpret_cast<HwcJniHandle*>(handle)->client;
++}
++
++std::string JStringToStd(JNIEnv* env, jstring str) {
++    if (!str) return {};
++    const char* chars = env->GetStringUTFChars(str, nullptr);
++    if (!chars) return {};
++    std::string out(chars);
++    env->ReleaseStringUTFChars(str, chars);
++    return out;
++}
++
++}  // namespace
++
++extern "C" {
++
++JNIEXPORT jlong JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeCreate(
++        JNIEnv* env, jobject /* clazz */, jobject callback_obj, jstring display_sock_path,
++        jstring input_sock_path) {
++    JavaVM* jvm = nullptr;
++    if (env->GetJavaVM(&jvm) != JNI_OK || !jvm || !callback_obj) {
++        return 0;
++    }
++    jclass cls = env->GetObjectClass(callback_obj);
++    jmethodID on_clip = env->GetMethodID(cls, "onNativeClipboardNotify", "([B)V");
++    jmethodID on_hotkey = env->GetMethodID(cls, "onNativeHotkey", "(I)V");
++    env->DeleteLocalRef(cls);
++    if (!on_clip || !on_hotkey) {
++        if (env->ExceptionCheck()) env->ExceptionClear();
++        return 0;
++    }
++    jobject global_ref = env->NewGlobalRef(callback_obj);
++    if (!global_ref) {
++        return 0;
++    }
++
++    auto client = std::make_shared<HwcClient>(jvm, global_ref, on_clip, on_hotkey,
++                                              JStringToStd(env, display_sock_path),
++                                              JStringToStd(env, input_sock_path));
++    if (!client->InitResources()) {
++        return 0;
++    }
++    return reinterpret_cast<jlong>(new HwcJniHandle{std::move(client)});
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeStart(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
++    if (auto c = FromHandle(handle)) {
++        c->Start();
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeStop(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
++    if (auto c = FromHandle(handle)) {
++        c->Stop();
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeDestroy(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
++    if (handle == 0) return;
++    auto* holder = reinterpret_cast<HwcJniHandle*>(handle);
++    if (holder->client) {
++        holder->client->Stop();
++    }
++    delete holder;
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeSetSurface(
++        JNIEnv* env, jobject /* clazz */, jlong handle, jobject surface, jint width,
++        jint height) {
++    if (auto c = FromHandle(handle)) {
++        c->SetSurface(env, surface, width, height);
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeUpdateSurfaceSize(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle, jint width, jint height) {
++    if (auto c = FromHandle(handle)) {
++        c->UpdateSurfaceSize(width, height);
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeSetVisible(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle, jboolean visible) {
++    if (auto c = FromHandle(handle)) {
++        c->SetVisible(visible == JNI_TRUE);
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeWakeVsync(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
++    if (auto c = FromHandle(handle)) {
++        c->WakeVsync();
++    }
++}
++
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeSetShortcutGrabEnabled(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle, jboolean enabled) {
++    if (auto c = FromHandle(handle)) {
++        c->SetShortcutGrabEnabled(enabled == JNI_TRUE);
++    }
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeSendTouchEvent(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle, jint action, jint pointer_id,
++        jfloat x_norm, jfloat y_norm, jlong time_ns) {
++    if (auto c = FromHandle(handle)) {
++        return c->SendTouchEvent(static_cast<uint32_t>(action), pointer_id, x_norm, y_norm,
++                                 static_cast<uint64_t>(time_ns))
++                       ? JNI_TRUE
++                       : JNI_FALSE;
++    }
++    return JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeSendClipboardSet(
++        JNIEnv* env, jobject /* clazz */, jlong handle, jbyteArray utf8_bytes) {
++    auto c = FromHandle(handle);
++    if (!c || !utf8_bytes) return JNI_FALSE;
++    jsize len = env->GetArrayLength(utf8_bytes);
++    if (len < 0) return JNI_FALSE;
++    std::vector<uint8_t> buf(static_cast<size_t>(len));
++    if (len > 0) {
++        env->GetByteArrayRegion(utf8_bytes, 0, len, reinterpret_cast<jbyte*>(buf.data()));
++    }
++    return c->SendClipboardSet(buf.data(), buf.size()) ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeSendImeCommit(
++        JNIEnv* env, jobject /* clazz */, jlong handle, jbyteArray utf8_bytes) {
++    auto c = FromHandle(handle);
++    if (!c || !utf8_bytes) return JNI_FALSE;
++    jsize len = env->GetArrayLength(utf8_bytes);
++    if (len <= 0) return JNI_FALSE;
++    std::vector<uint8_t> buf(static_cast<size_t>(len));
++    env->GetByteArrayRegion(utf8_bytes, 0, len, reinterpret_cast<jbyte*>(buf.data()));
++    return c->SendImeCommit(buf.data(), buf.size()) ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeSendUnlockedKeyMouse(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle, jint kind, jint code_or_btn,
++        jint state, jfloat x_norm, jfloat y_norm, jfloat axis_v, jfloat axis_h) {
++    if (auto c = FromHandle(handle)) {
++        return c->SendUnlockedKeyMouse(static_cast<uint32_t>(kind), code_or_btn, state, x_norm,
++                                       y_norm, axis_v, axis_h)
++                       ? JNI_TRUE
++                       : JNI_FALSE;
++    }
++    return JNI_FALSE;
++}
++
++}  // extern "C"

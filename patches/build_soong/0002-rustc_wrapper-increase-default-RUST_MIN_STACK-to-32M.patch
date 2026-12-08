@@ -1,0 +1,25 @@
+From ffa0bd442280ea95d28471b54a3214017624de10 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 08:23:19 +0800
+Subject: [PATCH 2/5] rustc_wrapper: increase default RUST_MIN_STACK to 32MB to
+ prevent stack overflow segfaults
+
+Change-Id: I7cf5438e54cad3d3d8064183be84c647e313075c
+---
+ scripts/rustc_wrapper.sh | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/scripts/rustc_wrapper.sh b/scripts/rustc_wrapper.sh
+index 6a24924..9a62053 100644
+--- a/scripts/rustc_wrapper.sh
++++ b/scripts/rustc_wrapper.sh
+@@ -22,6 +22,8 @@
+ # The first argument should be the path to rustc/clippy
+ set -e
+ 
++export RUST_MIN_STACK=${RUST_MIN_STACK:-33554432}
++
+ # Check if $SOONG_RUST_GEN_DIR is set, otherwise don't do anything.
+ if [ ! -z "${SOONG_RUST_GEN_DIR}" ]; then
+   if [[ $SOONG_RUST_GEN_DIR =~ ^/ ]]; then

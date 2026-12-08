@@ -1,0 +1,847 @@
+From c9d3a81b2d707dd26cd738990ce58cc48544a2eb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 23:56:45 +0800
+Subject: [PATCH 04/17] TerminalApp: support local Debian GUI display and input
+ without /dev/kvm
+
+Change-Id: Ib9adbeed86d749504caa4746be5b996fe9d20c1c
+---
+ .../terminal/DisplayActivity.kt               | 104 +++-
+ .../terminal/DisplaySurfaceView.kt            |  26 +
+ .../terminal/LocalLinuxDisplayClient.kt       | 582 ++++++++++++++++++
+ .../virtualization/terminal/MainActivity.kt   |   5 +-
+ android/TerminalApp/res/values/config.xml     |   2 +-
+ 5 files changed, 705 insertions(+), 14 deletions(-)
+ create mode 100644 android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxDisplayClient.kt
+
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+index 5fb39e1..0f662df 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+@@ -52,18 +52,69 @@ class DisplayActivity : BaseActivity() {
+     private lateinit var pictureInPictureParams: PictureInPictureParams
+     private var hasPointerCapture = false
+     private var debianVm: VirtualMachine? = null
++    private var localDisplayClient: LocalLinuxDisplayClient? = null
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         setContentView(R.layout.activity_display)
+         initializeViews()
+-        val vmm = applicationContext.getSystemService(VirtualMachineManager::class.java)
+-        debianVm = vmm?.get("debian")
+-        // TODO: Add error handling if vmm is missing
+-        debianVm?.let { vm ->
++        if (java.io.File("/dev/kvm").exists()) {
++            try {
++                val vmm = applicationContext.getSystemService(VirtualMachineManager::class.java)
++                debianVm = vmm?.get("debian")
++            } catch (e: Exception) {
++                android.util.Log.w(MainActivity.TAG, "VM lookup skipped, using local Linux display", e)
++            }
++        }
++        val vm = debianVm
++        if (vm != null) {
+             setupDisplayAndInput(vm)
+-            setupUI()
++        } else {
++            setupLocalDisplayAndInput()
++        }
++        setupUI()
++    }
++
++    override fun onStart() {
++        super.onStart()
++        localDisplayClient?.start()
++    }
++
++    override fun onStop() {
++        localDisplayClient?.stop()
++        super.onStop()
++    }
++
++    override fun onDestroy() {
++        localDisplayClient?.stop()
++        super.onDestroy()
++    }
++
++    private fun setupLocalDisplayAndInput() {
++        cursorView.visibility = View.GONE
++        val width = 1920
++        val height = 1080
++        val ratio = android.util.Rational(width, height)
++        (mainView.layoutParams as ConstraintLayout.LayoutParams).dimensionRatio =
++            ratio.toFloat().toString()
++        pictureInPictureParams =
++            PictureInPictureParams.Builder()
++                .setAspectRatio(ratio)
++                .setAutoEnterEnabled(true)
++                .build()
++        setPictureInPictureParams(pictureInPictureParams)
++        mainView.post {
++            val sourceRectHint = Rect()
++            mainView.getGlobalVisibleRect(sourceRectHint)
++            pictureInPictureParams =
++                PictureInPictureParams.Builder()
++                    .setAspectRatio(ratio)
++                    .setSourceRectHint(sourceRectHint)
++                    .setAutoEnterEnabled(true)
++                    .build()
++            setPictureInPictureParams(pictureInPictureParams)
+         }
++        localDisplayClient = LocalLinuxDisplayClient(mainView).also { it.start() }
+     }
+ 
+     private fun setupDisplayAndInput(vm: VirtualMachine) {
+@@ -105,7 +156,12 @@ class DisplayActivity : BaseActivity() {
+         setupButtons()
+         setupModifierKeys()
+         setupBackCallback()
+-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
++        requestedOrientation =
++            if (resources.getBoolean(R.bool.terminal_portrait_only)) {
++                ActivityInfo.SCREEN_ORIENTATION_LOCKED
++            } else {
++                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
++            }
+     }
+ 
+     private fun setupBackCallback() {
+@@ -127,7 +183,13 @@ class DisplayActivity : BaseActivity() {
+     private fun setupButtons() {
+         pipButton.setOnClickListener { this.enterPictureInPictureMode(pictureInPictureParams) }
+ 
+-        fullscreenButton.setOnClickListener { makeFullscreen() }
++        fullscreenButton.setOnClickListener {
++            if (isFullscreen()) {
++                exitFullscreen()
++            } else {
++                makeFullscreen()
++            }
++        }
+ 
+         keyboardButton.setOnClickListener { showSoftKeyboard() }
+ 
+@@ -141,9 +203,19 @@ class DisplayActivity : BaseActivity() {
+         }
+     }
+ 
++    override fun onPictureInPictureModeChanged(
++        isInPictureInPictureMode: Boolean,
++        newConfig: android.content.res.Configuration,
++    ) {
++        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
++        displayFlow.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
++        if (isInPictureInPictureMode) {
++            modifierKeysContainer.visibility = View.GONE
++        }
++    }
++
+     private fun setupModifierKeys() {
+-        val modifierKeysContainerView =
+-            findViewById<RelativeLayout>(R.id.display_activity_modifier_keys_container) as ViewGroup
++        val modifierKeysContainerView = modifierKeysContainer
+         val modifierKeysView =
+             LayoutInflater.from(this)
+                 .inflate(R.layout.modifier_keys_display, modifierKeysContainerView)
+@@ -161,7 +233,9 @@ class DisplayActivity : BaseActivity() {
+                     MotionEvent.ACTION_DOWN,
+                     MotionEvent.ACTION_UP -> {
+                         BTN_KEY_CODE_MAP[view.id]?.let { keyCode ->
+-                            debianVm?.sendKeyEvent(keyCode, event.action == MotionEvent.ACTION_DOWN)
++                            val down = event.action == MotionEvent.ACTION_DOWN
++                            debianVm?.sendKeyEvent(keyCode, down)
++                            localDisplayClient?.sendLinuxKeyCode(keyCode, down)
+                         }
+                     }
+                 }
+@@ -186,7 +260,7 @@ class DisplayActivity : BaseActivity() {
+             hide(WindowInsets.Type.systemBars())
+             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+         }
+-        // TODO: Consider devices like laptops where landscape is the default mode.
++        fullscreenButton.setIconResource(R.drawable.ic_fullscreen_exit)
+         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+     }
+ 
+@@ -196,7 +270,13 @@ class DisplayActivity : BaseActivity() {
+             show(WindowInsets.Type.systemBars())
+             systemBarsBehavior = WindowInsetsController.BEHAVIOR_DEFAULT
+         }
+-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
++        fullscreenButton.setIconResource(R.drawable.ic_fullscreen)
++        requestedOrientation =
++            if (resources.getBoolean(R.bool.terminal_portrait_only)) {
++                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
++            } else {
++                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
++            }
+     }
+ 
+     private fun isFullscreen(): Boolean {
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+index 5cdb76a..f944afd 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+@@ -28,12 +28,35 @@ val HARDWARE_KEYCODE_SHIFT: Short = 42
+ 
+ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(context, attrs) {
+     lateinit var virtualMachine: VirtualMachine
++    var localKeyCallback: ((KeyEvent) -> Boolean)? = null
+ 
+     init {
+         setFocusable(true)
+         setFocusableInTouchMode(true)
+     }
+ 
++    override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
++        val cb = localKeyCallback
++        if (
++            cb != null &&
++                (event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
++                    event.keyCode == KeyEvent.KEYCODE_BACK ||
++                    event.scanCode == 1 ||
++                    event.scanCode == 158)
++        ) {
++            return cb(event)
++        }
++        return super.dispatchKeyEventPreIme(event)
++    }
++
++    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
++        val cb = localKeyCallback
++        if (cb != null) {
++            return cb(event)
++        }
++        return super.dispatchKeyEvent(event)
++    }
++
+     fun convertAndroidKeyCodeToEvdevScanCode(androidKeyCode: Int): Short {
+         return when (androidKeyCode) {
+             // Alphanumeric keys
+@@ -123,6 +146,9 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+ 
+     inner class InputConnection : BaseInputConnection(this, false) {
+         override fun sendKeyEvent(event: KeyEvent): Boolean {
++            localKeyCallback?.let {
++                return it(event)
++            }
+             if (event.isShiftPressed || shouldSyntheticallyPressShift(event)) {
+                 virtualMachine.sendKeyEvent(HARDWARE_KEYCODE_SHIFT, true)
+             }
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxDisplayClient.kt b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxDisplayClient.kt
+new file mode 100644
+index 0000000..f0f0978
+--- /dev/null
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxDisplayClient.kt
+@@ -0,0 +1,582 @@
++/*
++ * Copyright (C) 2025 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.virtualization.terminal
++
++import android.graphics.Bitmap
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.Rect
++import android.util.Log
++import android.view.InputDevice
++import android.view.KeyEvent
++import android.view.MotionEvent
++import android.view.SurfaceHolder
++import android.view.SurfaceView
++import android.view.View
++import com.android.virtualization.terminal.MainActivity.Companion.TAG
++import java.io.BufferedInputStream
++import java.io.BufferedOutputStream
++import java.io.DataInputStream
++import java.io.DataOutputStream
++import java.io.IOException
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicBoolean
++
++internal class LocalLinuxDisplayClient(
++    private val surfaceView: DisplaySurfaceView,
++    private val host: String = "127.0.0.1",
++    private val port: Int = 5900,
++) : SurfaceHolder.Callback {
++    private val running = AtomicBoolean(false)
++    private val surfaceReady = AtomicBoolean(false)
++    private val writeExecutor = Executors.newSingleThreadExecutor()
++    private var readerThread: Thread? = null
++    @Volatile private var outStream: DataOutputStream? = null
++    @Volatile private var socket: Socket? = null
++
++    private var fbWidth: Int = 1920
++    private var fbHeight: Int = 1200
++    private var framebuffer: Bitmap? = null
++    private val fbLock = Any()
++    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
++
++    private var pointerX: Int = 960
++    private var pointerY: Int = 600
++    private var buttonMask: Int = 0
++
++    init {
++        surfaceView.holder.addCallback(this)
++        if (surfaceView.holder.surface.isValid) {
++            surfaceReady.set(true)
++        }
++        setupInputHandlers()
++    }
++
++    fun start() {
++        if (running.compareAndSet(false, true)) {
++            readerThread = Thread({ runClientLoop() }, "LocalLinuxDisplayRfbReader").also {
++                it.isDaemon = true
++                it.start()
++            }
++        }
++    }
++
++    fun stop() {
++        running.set(false)
++        try {
++            socket?.close()
++        } catch (_: IOException) {}
++        readerThread?.interrupt()
++        readerThread = null
++    }
++
++    override fun surfaceCreated(holder: SurfaceHolder) {
++        surfaceReady.set(true)
++        drawCurrentFrame()
++    }
++
++    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
++        surfaceReady.set(true)
++        drawCurrentFrame()
++    }
++
++    override fun surfaceDestroyed(holder: SurfaceHolder) {
++        surfaceReady.set(false)
++    }
++
++    private fun setupInputHandlers() {
++        surfaceView.localKeyCallback = { event ->
++            handleAndroidKeyEvent(event)
++            true
++        }
++
++        surfaceView.setOnKeyListener { _: View?, _: Int, event: KeyEvent? ->
++            if (event != null) {
++                handleAndroidKeyEvent(event)
++                true
++            } else {
++                false
++            }
++        }
++
++        surfaceView.setOnTouchListener { v: View, event: MotionEvent ->
++            val w = v.width.coerceAtLeast(1)
++            val h = v.height.coerceAtLeast(1)
++            val x = ((event.x / w) * fbWidth).toInt().coerceIn(0, fbWidth - 1)
++            val y = ((event.y / h) * fbHeight).toInt().coerceIn(0, fbHeight - 1)
++            pointerX = x
++            pointerY = y
++
++            val isMouse = (event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
++            when (event.actionMasked) {
++                MotionEvent.ACTION_DOWN,
++                MotionEvent.ACTION_MOVE -> {
++                    buttonMask = if (isMouse) mapMouseButtons(event.buttonState) else 1
++                    sendPointerEvent(buttonMask, pointerX, pointerY)
++                }
++                MotionEvent.ACTION_UP,
++                MotionEvent.ACTION_CANCEL -> {
++                    buttonMask = 0
++                    sendPointerEvent(0, pointerX, pointerY)
++                }
++            }
++            true
++        }
++
++        surfaceView.setOnGenericMotionListener { v: View, event: MotionEvent ->
++            val w = v.width.coerceAtLeast(1)
++            val h = v.height.coerceAtLeast(1)
++            val x = ((event.x / w) * fbWidth).toInt().coerceIn(0, fbWidth - 1)
++            val y = ((event.y / h) * fbHeight).toInt().coerceIn(0, fbHeight - 1)
++            pointerX = x
++            pointerY = y
++
++            when (event.actionMasked) {
++                MotionEvent.ACTION_HOVER_MOVE,
++                MotionEvent.ACTION_BUTTON_PRESS,
++                MotionEvent.ACTION_BUTTON_RELEASE -> {
++                    buttonMask = mapMouseButtons(event.buttonState)
++                    sendPointerEvent(buttonMask, pointerX, pointerY)
++                    true
++                }
++                MotionEvent.ACTION_SCROLL -> {
++                    val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
++                    if (vScroll > 0f) {
++                        sendPointerEvent(buttonMask or 8, pointerX, pointerY)
++                        sendPointerEvent(buttonMask, pointerX, pointerY)
++                    } else if (vScroll < 0f) {
++                        sendPointerEvent(buttonMask or 16, pointerX, pointerY)
++                        sendPointerEvent(buttonMask, pointerX, pointerY)
++                    }
++                    true
++                }
++                else -> false
++            }
++        }
++
++        surfaceView.setOnCapturedPointerListener { _: View?, event: MotionEvent? ->
++            if (event == null) return@setOnCapturedPointerListener false
++            when (event.actionMasked) {
++                MotionEvent.ACTION_MOVE,
++                MotionEvent.ACTION_BUTTON_PRESS,
++                MotionEvent.ACTION_BUTTON_RELEASE -> {
++                    pointerX = (pointerX + event.x.toInt()).coerceIn(0, fbWidth - 1)
++                    pointerY = (pointerY + event.y.toInt()).coerceIn(0, fbHeight - 1)
++                    buttonMask = mapMouseButtons(event.buttonState)
++                    sendPointerEvent(buttonMask, pointerX, pointerY)
++                    true
++                }
++                MotionEvent.ACTION_SCROLL -> {
++                    val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
++                    if (vScroll > 0f) {
++                        sendPointerEvent(buttonMask or 8, pointerX, pointerY)
++                        sendPointerEvent(buttonMask, pointerX, pointerY)
++                    } else if (vScroll < 0f) {
++                        sendPointerEvent(buttonMask or 16, pointerX, pointerY)
++                        sendPointerEvent(buttonMask, pointerX, pointerY)
++                    }
++                    true
++                }
++                else -> false
++            }
++        }
++    }
++
++    private fun mapMouseButtons(buttonState: Int): Int {
++        var mask = 0
++        if ((buttonState and MotionEvent.BUTTON_PRIMARY) != 0) mask = mask or 1
++        if ((buttonState and MotionEvent.BUTTON_TERTIARY) != 0) mask = mask or 2
++        if ((buttonState and MotionEvent.BUTTON_SECONDARY) != 0) mask = mask or 4
++        return mask
++    }
++
++    fun sendLinuxKeyCode(linuxKeyCode: Short, down: Boolean) {
++        val keysym = linuxKeyCodeToKeysym(linuxKeyCode.toInt())
++        if (keysym != 0) {
++            sendKeysym(keysym, down)
++        }
++    }
++
++    fun handleAndroidKeyEvent(event: KeyEvent) {
++        val down = event.action == KeyEvent.ACTION_DOWN
++        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) {
++            return
++        }
++        if (event.scanCode == 1 || event.scanCode == 158 || event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK) {
++            sendKeysym(0xff1b, down) // XK_Escape
++            return
++        }
++        val keysym = androidKeyEventToKeysym(event)
++        if (keysym != 0) {
++            sendKeysym(keysym, down)
++        }
++    }
++
++    private fun sendPointerEvent(mask: Int, x: Int, y: Int) {
++        writeExecutor.execute {
++            val out = outStream ?: return@execute
++            try {
++                synchronized(out) {
++                    out.writeByte(5) // PointerEvent
++                    out.writeByte(mask and 0xff)
++                    out.writeShort(x and 0xffff)
++                    out.writeShort(y and 0xffff)
++                    out.flush()
++                }
++            } catch (e: IOException) {
++                Log.w(TAG, "Failed to send PointerEvent", e)
++            }
++        }
++    }
++
++    fun sendKeysym(keysym: Int, down: Boolean) {
++        writeExecutor.execute {
++            val out = outStream ?: return@execute
++            try {
++                synchronized(out) {
++                    out.writeByte(4) // KeyEvent
++                    out.writeByte(if (down) 1 else 0)
++                    out.writeShort(0)
++                    out.writeInt(keysym)
++                    out.flush()
++                }
++            } catch (e: IOException) {
++                Log.w(TAG, "Failed to send KeyEvent", e)
++            }
++        }
++    }
++
++    private fun requestFramebufferUpdate(incremental: Boolean) {
++        writeExecutor.execute {
++            val out = outStream ?: return@execute
++            try {
++                synchronized(out) {
++                    out.writeByte(3) // FramebufferUpdateRequest
++                    out.writeByte(if (incremental) 1 else 0)
++                    out.writeShort(0)
++                    out.writeShort(0)
++                    out.writeShort(fbWidth)
++                    out.writeShort(fbHeight)
++                    out.flush()
++                }
++            } catch (e: IOException) {
++                Log.w(TAG, "Failed to send FramebufferUpdateRequest", e)
++            }
++        }
++    }
++
++    private fun runClientLoop() {
++        while (running.get()) {
++            try {
++                connectAndProcess()
++            } catch (e: Exception) {
++                if (running.get()) {
++                    Log.w(TAG, "LocalLinuxDisplayClient connection error, retrying in 500ms: ${e.message}")
++                    try {
++                        Thread.sleep(500)
++                    } catch (_: InterruptedException) {
++                        break
++                    }
++                }
++            } finally {
++                outStream = null
++                try {
++                    socket?.close()
++                } catch (_: IOException) {}
++                socket = null
++            }
++        }
++    }
++
++    private fun connectAndProcess() {
++        val sock = Socket()
++        sock.tcpNoDelay = true
++        sock.connect(InetSocketAddress(host, port), 2000)
++        socket = sock
++
++        val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 262144))
++        val output = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 65536))
++
++        // 1. ProtocolVersion handshake (12 bytes: "RFB 003.008\n")
++        val versionBytes = ByteArray(12)
++        input.readFully(versionBytes)
++        output.write("RFB 003.008\n".toByteArray(Charsets.US_ASCII))
++        output.flush()
++
++        // 2. Security negotiation
++        val numSecTypes = input.readUnsignedByte()
++        if (numSecTypes == 0) {
++            val reasonLen = input.readInt()
++            val reason = ByteArray(reasonLen)
++            input.readFully(reason)
++            throw IOException("RFB security failed: ${String(reason)}")
++        }
++        val secTypes = ByteArray(numSecTypes)
++        input.readFully(secTypes)
++        // Select SecurityType = 1 (None)
++        output.writeByte(1)
++        output.flush()
++
++        val secResult = input.readInt()
++        if (secResult != 0) {
++            throw IOException("RFB security result: $secResult")
++        }
++
++        // 3. ClientInit (shared = 1)
++        output.writeByte(1)
++        output.flush()
++
++        // 4. ServerInit
++        val width = input.readUnsignedShort()
++        val height = input.readUnsignedShort()
++        val serverPixelFormat = ByteArray(16)
++        input.readFully(serverPixelFormat)
++        val nameLen = input.readInt()
++        if (nameLen > 0) {
++            val nameBytes = ByteArray(nameLen)
++            input.readFully(nameBytes)
++            Log.i(TAG, "Connected to local Linux GUI server '${String(nameBytes)}' (${width}x${height})")
++        }
++
++        synchronized(fbLock) {
++            fbWidth = width
++            fbHeight = height
++            if (framebuffer == null || framebuffer?.width != width || framebuffer?.height != height) {
++                framebuffer = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
++                    eraseColor(Color.BLACK)
++                }
++            }
++        }
++
++        // 5. SetPixelFormat: 32bpp, depth 24, little-endian, true-color, R=16, G=8, B=0
++        synchronized(output) {
++            output.writeByte(0) // SetPixelFormat
++            output.writeByte(0)
++            output.writeByte(0)
++            output.writeByte(0)
++            output.writeByte(32) // bitsPerPixel
++            output.writeByte(24) // depth
++            output.writeByte(0)  // bigEndian = false
++            output.writeByte(1)  // trueColor = true
++            output.writeShort(255) // redMax
++            output.writeShort(255) // greenMax
++            output.writeShort(255) // blueMax
++            output.writeByte(16) // redShift
++            output.writeByte(8)  // greenShift
++            output.writeByte(0)  // blueShift
++            output.writeByte(0)
++            output.writeByte(0)
++            output.writeByte(0)
++
++            // 6. SetEncodings: Raw (0), DesktopSize (-223)
++            output.writeByte(2) // SetEncodings
++            output.writeByte(0)
++            output.writeShort(2)
++            output.writeInt(0)    // Raw
++            output.writeInt(-223) // DesktopSize
++            output.flush()
++        }
++
++        outStream = output
++        requestFramebufferUpdate(incremental = false)
++
++        var rawBuf = ByteArray(width * height * 4)
++        var pixelBuf = IntArray(width * height)
++
++        while (running.get()) {
++            val msgType = input.readUnsignedByte()
++            when (msgType) {
++                0 -> { // FramebufferUpdate
++                    input.readUnsignedByte() // padding
++                    val numRects = input.readUnsignedShort()
++                    for (i in 0 until numRects) {
++                        val rx = input.readUnsignedShort()
++                        val ry = input.readUnsignedShort()
++                        val rw = input.readUnsignedShort()
++                        val rh = input.readUnsignedShort()
++                        val encoding = input.readInt()
++                        if (encoding == -223) { // DesktopSize
++                            synchronized(fbLock) {
++                                fbWidth = rw
++                                fbHeight = rh
++                                framebuffer = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
++                            }
++                            if (rawBuf.size < rw * rh * 4) {
++                                rawBuf = ByteArray(rw * rh * 4)
++                                pixelBuf = IntArray(rw * rh)
++                            }
++                        } else if (encoding == 0) { // Raw
++                            val numPixels = rw * rh
++                            val numBytes = numPixels * 4
++                            if (rawBuf.size < numBytes) {
++                                rawBuf = ByteArray(numBytes)
++                                pixelBuf = IntArray(numPixels)
++                            }
++                            input.readFully(rawBuf, 0, numBytes)
++                            var bi = 0
++                            for (pi in 0 until numPixels) {
++                                val b = rawBuf[bi].toInt() and 0xff
++                                val g = rawBuf[bi + 1].toInt() and 0xff
++                                val r = rawBuf[bi + 2].toInt() and 0xff
++                                pixelBuf[pi] = -0x1000000 or (r shl 16) or (g shl 8) or b
++                                bi += 4
++                            }
++                            synchronized(fbLock) {
++                                val bmp = framebuffer
++                                if (bmp != null && rx + rw <= bmp.width && ry + rh <= bmp.height) {
++                                    bmp.setPixels(pixelBuf, 0, rw, rx, ry, rw, rh)
++                                }
++                            }
++                        } else {
++                            throw IOException("Unsupported RFB encoding: $encoding")
++                        }
++                    }
++                    drawCurrentFrame()
++                    requestFramebufferUpdate(incremental = true)
++                }
++                1 -> { // SetColorMapEntries
++                    input.readUnsignedByte()
++                    input.readUnsignedShort()
++                    val numColors = input.readUnsignedShort()
++                    input.skipBytes(numColors * 6)
++                }
++                2 -> { // Bell
++                }
++                3 -> { // ServerCutText
++                    input.readUnsignedByte()
++                    input.readUnsignedShort()
++                    val len = input.readInt()
++                    if (len > 0) {
++                        val skip = ByteArray(len)
++                        input.readFully(skip)
++                    }
++                }
++                else -> {
++                    throw IOException("Unknown RFB server message type: $msgType")
++                }
++            }
++        }
++    }
++
++    private fun drawCurrentFrame() {
++        if (!surfaceReady.get()) return
++        val holder = surfaceView.holder
++        val canvas = try {
++            holder.lockHardwareCanvas()
++        } catch (_: Exception) {
++            try {
++                holder.lockCanvas()
++            } catch (_: Exception) {
++                null
++            }
++        } ?: return
++
++        try {
++            synchronized(fbLock) {
++                val bmp = framebuffer
++                if (bmp != null) {
++                    val dst = Rect(0, 0, canvas.width, canvas.height)
++                    canvas.drawBitmap(bmp, null, dst, paint)
++                }
++            }
++        } finally {
++            try {
++                holder.unlockCanvasAndPost(canvas)
++            } catch (_: Exception) {}
++        }
++    }
++
++    private fun linuxKeyCodeToKeysym(linuxCode: Int): Int {
++        return when (linuxCode) {
++            0x01 -> 0xff1b // Esc
++            0x0F -> 0xff09 // Tab
++            0x1D -> 0xffe3 // Ctrl_L
++            0x38 -> 0xffe9 // Alt_L
++            0x3B -> 0xffbe // F1
++            0x3C -> 0xffbf // F2
++            0x3D -> 0xffc0 // F3
++            0x3E -> 0xffc1 // F4
++            0x3F -> 0xffc2 // F5
++            0x40 -> 0xffc3 // F6
++            0x41 -> 0xffc4 // F7
++            0x42 -> 0xffc5 // F8
++            0x43 -> 0xffc6 // F9
++            0x44 -> 0xffc7 // F10
++            0x57 -> 0xffc8 // F11
++            0x58 -> 0xffc9 // F12
++            0x66 -> 0xff50 // Home
++            0x67 -> 0xff52 // Up
++            0x68 -> 0xff55 // PgUp
++            0x69 -> 0xff51 // Left
++            0x6A -> 0xff53 // Right
++            0x6B -> 0xff57 // End
++            0x6C -> 0xff54 // Down
++            0x6D -> 0xff56 // PgDn
++            else -> 0
++        }
++    }
++
++    private fun androidKeyEventToKeysym(event: KeyEvent): Int {
++        when (event.keyCode) {
++            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> return 0xff0d
++            KeyEvent.KEYCODE_DEL -> return 0xff08
++            KeyEvent.KEYCODE_FORWARD_DEL -> return 0xffff
++            KeyEvent.KEYCODE_TAB -> return 0xff09
++            KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK -> return 0xff1b
++            KeyEvent.KEYCODE_DPAD_LEFT -> return 0xff51
++            KeyEvent.KEYCODE_DPAD_UP -> return 0xff52
++            KeyEvent.KEYCODE_DPAD_RIGHT -> return 0xff53
++            KeyEvent.KEYCODE_DPAD_DOWN -> return 0xff54
++            KeyEvent.KEYCODE_MOVE_HOME -> return 0xff50
++            KeyEvent.KEYCODE_MOVE_END -> return 0xff57
++            KeyEvent.KEYCODE_PAGE_UP -> return 0xff55
++            KeyEvent.KEYCODE_PAGE_DOWN -> return 0xff56
++            KeyEvent.KEYCODE_INSERT -> return 0xff63
++            KeyEvent.KEYCODE_SHIFT_LEFT -> return 0xffe1
++            KeyEvent.KEYCODE_SHIFT_RIGHT -> return 0xffe2
++            KeyEvent.KEYCODE_CTRL_LEFT -> return 0xffe3
++            KeyEvent.KEYCODE_CTRL_RIGHT -> return 0xffe4
++            KeyEvent.KEYCODE_ALT_LEFT -> return 0xffe9
++            KeyEvent.KEYCODE_ALT_RIGHT -> return 0xffea
++            KeyEvent.KEYCODE_META_LEFT -> return 0xffeb
++            KeyEvent.KEYCODE_META_RIGHT -> return 0xffec
++            KeyEvent.KEYCODE_CAPS_LOCK -> return 0xffe5
++            KeyEvent.KEYCODE_F1 -> return 0xffbe
++            KeyEvent.KEYCODE_F2 -> return 0xffbf
++            KeyEvent.KEYCODE_F3 -> return 0xffc0
++            KeyEvent.KEYCODE_F4 -> return 0xffc1
++            KeyEvent.KEYCODE_F5 -> return 0xffc2
++            KeyEvent.KEYCODE_F6 -> return 0xffc3
++            KeyEvent.KEYCODE_F7 -> return 0xffc4
++            KeyEvent.KEYCODE_F8 -> return 0xffc5
++            KeyEvent.KEYCODE_F9 -> return 0xffc6
++            KeyEvent.KEYCODE_F10 -> return 0xffc7
++            KeyEvent.KEYCODE_F11 -> return 0xffc8
++            KeyEvent.KEYCODE_F12 -> return 0xffc9
++        }
++        val unicode = event.getUnicodeChar(event.metaState and (KeyEvent.META_CTRL_MASK.inv() and KeyEvent.META_ALT_MASK.inv()))
++        if (unicode in 0x20..0x7e) {
++            return unicode
++        }
++        if (event.keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
++            val base = if (event.isShiftPressed) 'A'.code else 'a'.code
++            return base + (event.keyCode - KeyEvent.KEYCODE_A)
++        }
++        return 0
++    }
++}
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+index 7918793..ae9bc49 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+@@ -184,7 +184,10 @@ public class MainActivity :
+             if (Flags.terminalGuiSupport()) {
+                 it.setOnClickListener {
+                     val intent = Intent(this, DisplayActivity::class.java)
+-                    intent.flags = intent.flags or Intent.FLAG_ACTIVITY_CLEAR_TASK
++                    intent.flags =
++                        intent.flags or
++                            Intent.FLAG_ACTIVITY_NEW_TASK or
++                            Intent.FLAG_ACTIVITY_CLEAR_TASK
+                     this.startActivity(intent)
+                 }
+             }
+diff --git a/android/TerminalApp/res/values/config.xml b/android/TerminalApp/res/values/config.xml
+index f42a8c2..4b57856 100644
+--- a/android/TerminalApp/res/values/config.xml
++++ b/android/TerminalApp/res/values/config.xml
+@@ -17,5 +17,5 @@
+ <resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+     <bool name="terminal_portrait_only">true</bool>
+     <item name="activity_split_ratio" format="float" type="dimen">0.3</item>
+-    <bool name="gfxstream_supported">false</bool>
++    <bool name="gfxstream_supported">true</bool>
+ </resources>

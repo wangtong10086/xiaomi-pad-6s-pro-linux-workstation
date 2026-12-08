@@ -1,0 +1,41 @@
+# Build outputs & compiled binaries
+*.o
+*.a
+*.so
+*.so.*
+*.apk
+*.jar
+*.dex
+*.pyc
+__pycache__/
+build/
+out/
+
+# Personal databases, keys, secrets & local preseed binaries
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.key
+*.pem
+*.p12
+*.jks
+*.pk8
+keybox.xml
+custom.pif.prop
+device/xiaomi/sheng/preseed/staged/Magisk.apk
+device/xiaomi/sheng/preseed/staged/magisk.db
+device/xiaomi/sheng/preseed/staged/lspd/
+device/xiaomi/sheng/preseed/staged/modules/**/*.apk
+device/xiaomi/sheng/preseed/staged/modules/**/*.so
+device/xiaomi/sheng/preseed/staged/modules/**/*.dex
+device/xiaomi/sheng/preseed/staged/modules/**/machikado
+device/xiaomi/sheng/preseed/staged/modules/**/mazoku
+device/xiaomi/sheng/preseed/staged/modules/**/dex2oat*
+device/xiaomi/sheng/preseed/staged/modules/**/zygiskd*
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.orig
+*.rej

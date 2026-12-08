@@ -1,0 +1,38 @@
+From 441ded171730213b59e47c9a9105b96c18ea6bfa Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 22:10:39 +0800
+Subject: [PATCH 3/4] Accept nullable projections from SearchIndexablesProvider
+ dispatch
+
+Change-Id: I00a5bf06a79f8bb05bd3d188aea66edcc56fcc43
+---
+ .../android/quickstep/LauncherSearchIndexablesProvider.kt   | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/quickstep/src/com/android/quickstep/LauncherSearchIndexablesProvider.kt b/quickstep/src/com/android/quickstep/LauncherSearchIndexablesProvider.kt
+index 510e25b..6b73a0f 100644
+--- a/quickstep/src/com/android/quickstep/LauncherSearchIndexablesProvider.kt
++++ b/quickstep/src/com/android/quickstep/LauncherSearchIndexablesProvider.kt
+@@ -39,7 +39,7 @@ class LauncherSearchIndexablesProvider : SearchIndexablesProvider() {
+ 
+     override fun onCreate(): Boolean = true
+ 
+-    override fun queryXmlResources(strings: Array<String>): Cursor {
++    override fun queryXmlResources(strings: Array<String>?): Cursor {
+         val cursor = MatrixCursor(SearchIndexablesContract.INDEXABLES_XML_RES_COLUMNS)
+         val context = context ?: return cursor
+         val settingsActivity =
+@@ -77,10 +77,10 @@ class LauncherSearchIndexablesProvider : SearchIndexablesProvider() {
+         return DisplayController.INSTANCE.get(context).info.isRotationAllowed
+     }
+ 
+-    override fun queryRawData(projection: Array<String>) =
++    override fun queryRawData(projection: Array<String>?) =
+         MatrixCursor(SearchIndexablesContract.INDEXABLES_RAW_COLUMNS)
+ 
+-    override fun queryNonIndexableKeys(projection: Array<String>): Cursor {
++    override fun queryNonIndexableKeys(projection: Array<String>?): Cursor {
+         val cursor = MatrixCursor(SearchIndexablesContract.NON_INDEXABLES_KEYS_COLUMNS)
+         if (Flags.oneGridSpecs() && !isDeviceTablet() && !isRotationAllowed()) {
+             cursor.addRow(arrayOf(ALLOW_ROTATION_KEY))

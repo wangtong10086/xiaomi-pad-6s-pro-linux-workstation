@@ -1,0 +1,31 @@
+From d7801f7b2b6b921f62da1c6dd6b22c3769917c17 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 13:19:17 +0800
+Subject: [PATCH 1/5] sm8550-common: Only build libudfpshandler when
+ TARGET_HAS_UDFPS is true
+
+---
+ common.mk | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/common.mk b/common.mk
+index fb3e733..f2518e5 100644
+--- a/common.mk
++++ b/common.mk
+@@ -150,12 +150,12 @@ PRODUCT_PACKAGES += \
+ 
+ # Fingerprint
+ PRODUCT_PACKAGES += \
+-    android.hardware.biometrics.fingerprint-service.xiaomi \
+-    libudfpshandler
++    android.hardware.biometrics.fingerprint-service.xiaomi
+ 
+ ifeq ($(TARGET_HAS_UDFPS),true)
+ PRODUCT_PACKAGES += \
+-    FrameworkResOverlayUdfps
++    FrameworkResOverlayUdfps \
++    libudfpshandler
+ 
+ PRODUCT_VENDOR_PROPERTIES += \
+     ro.vendor.sensors.xiaomi.udfps=true

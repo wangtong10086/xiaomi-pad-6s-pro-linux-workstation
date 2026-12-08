@@ -1,0 +1,1493 @@
+From 627252eb00324b5b35ef665adf68e65656740ab0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:41:37 +0800
+Subject: [PATCH 17/17] TerminalApp: multi-plane SDM HWC direct scanout, HW
+ cursor, and Android 16 container/reparent buffer release
+
+- Support multi-plane zero-copy UBWC/RGBA/BGRA direct scanout (`ShengLinuxPlane0..3`)
+  and dedicated hardware cursor layer (`ShengLinuxCursor`) in `linux_hwc_jni.cpp`
+  for `5x DEVICE` composition (`usesClientComposition=false`).
+- Fix Android 16 SurfaceFlinger `Layer::setBuffer(nullptr)` silently dropping
+  `releaseBufferListener` without firing `OnBufferRelease`: convert `holder->sc`
+  (`ShengLinuxWaylandHwc`) into a pure parent container, move GL/1-plane swapchain
+  to child `holder->main_sc` (`ShengLinuxMain`), and tear down inactive planes via
+  atomic `hide + reparent(nullptr)` + `ASurfaceControl_release()` so `Layer::~Layer()`
+  guarantees release callback and retire fence delivery across `multi-plane <-> GL`
+  and `F11` transitions with zero hangs or FD leaks.
+
+Verified live on <DEVICE_SERIAL> (4/4 independent QA gates passed).
+
+Change-Id: I326e6d97f3688c30381b6a1112f883ad4f223be8
+---
+ android/TerminalApp/jni/linux_hwc_jni.cpp | 1104 +++++++++++++++++++--
+ 1 file changed, 1013 insertions(+), 91 deletions(-)
+
+diff --git a/android/TerminalApp/jni/linux_hwc_jni.cpp b/android/TerminalApp/jni/linux_hwc_jni.cpp
+index 93d0131..9f8b0e6 100644
+--- a/android/TerminalApp/jni/linux_hwc_jni.cpp
++++ b/android/TerminalApp/jni/linux_hwc_jni.cpp
+@@ -35,9 +35,11 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cmath>
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ #include <deque>
+ #include <memory>
+@@ -83,11 +85,22 @@ constexpr uint16_t kTypeImeCommit = 5;
+ constexpr uint16_t kTypeUnlockedKeyMouse = 6;
+ constexpr uint16_t kTypeDirectBufAck = 7;
+ constexpr uint16_t kTypeReleaseDirectBuf = 8;
++constexpr uint16_t kTypeCursorInit = 9;
++constexpr uint16_t kTypeCursorRelease = 10;
+ constexpr uint16_t kTypePresentFrame = 101;
+ constexpr uint16_t kTypeClipboardNotify = 102;
+ constexpr uint16_t kTypeRegisterDirectBuf = 103;
+ constexpr uint16_t kTypeUnregisterDirectBuf = 104;
+ constexpr uint16_t kTypePresentDirectBuf = 105;
++constexpr uint16_t kTypeCursorUpdate = 106;
++constexpr uint16_t kTypePresentLayers = 107;
++constexpr uint16_t kTypeSetNightLight = 108;
++
++constexpr uint32_t kCursorSlotCount = 3;
++constexpr uint32_t kCursorBufferSize = 128;
++constexpr uint32_t kMaxDirectPlanes = 4;
++constexpr uint32_t kPlaneFlagOpaque = 1u << 0;
++constexpr uint32_t kPlaneFlagReuseBuf = 1u << 1;
+ 
+ constexpr uint64_t kVsyncIdlePauseNs = 300000000ULL;         // 300ms (still >7 frames slack at 24fps)
+ constexpr uint64_t kFrameRateVoteDropNs = 1000000000ULL;     // 1000ms static idle -> drop to 0Hz vote (SF -> 30Hz)
+@@ -96,8 +109,9 @@ constexpr float kAdaptiveLowFps = 60.0f;
+ constexpr uint64_t kAdaptiveLowPeriodNs = 16666667ULL;       // 60.00 Hz period
+ constexpr uint64_t kAdaptiveLowGateMinNs = 14500000ULL;      // 60Hz defense-in-depth VSync gate (passes 60Hz 1:1)
+ constexpr uint64_t kPerfBurstPingIntervalNs = 300000000ULL;  // <=3.3Hz fire-and-forget burst ping
+-constexpr size_t kBufferReleasePoolSize = 16;
+-constexpr size_t kMaxDirectBufs = 16;
++constexpr size_t kBufferReleasePoolSize = 32;
++constexpr size_t kMaxDirectBufs = 32;
++constexpr size_t kMaxDirectTemplates = 12;
+ constexpr size_t kVsyncShmSize = 4096;
+ constexpr size_t kMaxPayloadBytes = 4u * 1024u * 1024u;
+ constexpr int kMaxAncillaryFds = 8;
+@@ -181,6 +195,61 @@ struct ShwcReleaseDirectBuf {
+ };
+ static_assert(sizeof(ShwcReleaseDirectBuf) == 4, "ShwcReleaseDirectBuf size mismatch");
+ 
++struct ShwcCursorInit {
++    uint32_t width;
++    uint32_t height;
++    uint32_t drm_format;
++    uint32_t slot_count;
++    ShwcSlotDesc slots[kCursorSlotCount];
++};
++static_assert(sizeof(ShwcCursorInit) == 64, "ShwcCursorInit size mismatch");
++
++struct ShwcCursorUpdate {
++    uint32_t visible;
++    int32_t x;
++    int32_t y;
++    uint32_t slot_index;
++    uint32_t has_new_buffer;
++};
++static_assert(sizeof(ShwcCursorUpdate) == 20, "ShwcCursorUpdate size mismatch");
++
++struct ShwcLayerDesc {
++    uint32_t buf_id;
++    uint32_t flags;
++    int32_t src_x;
++    int32_t src_y;
++    int32_t src_w;
++    int32_t src_h;
++    int32_t dst_x;
++    int32_t dst_y;
++    int32_t dst_w;
++    int32_t dst_h;
++    int32_t dmg_x;
++    int32_t dmg_y;
++    int32_t dmg_w;
++    int32_t dmg_h;
++    float alpha;
++    uint32_t reserved;
++};
++static_assert(sizeof(ShwcLayerDesc) == 64, "ShwcLayerDesc size mismatch");
++
++struct ShwcPresentLayers {
++    uint32_t layer_count;
++    uint32_t flags;
++    ShwcLayerDesc layers[kMaxDirectPlanes];
++};
++static_assert(sizeof(ShwcPresentLayers) == 8 + 64 * kMaxDirectPlanes,
++              "ShwcPresentLayers size mismatch");
++
++struct ShwcSetNightLight {
++    uint32_t active;
++    uint32_t temperature;
++    float r;
++    float g;
++    float b;
++};
++static_assert(sizeof(ShwcSetNightLight) == 20, "ShwcSetNightLight size mismatch");
++
+ struct ShwcTouchEvent {
+     uint32_t action;
+     int32_t pointer_id;
+@@ -666,12 +735,52 @@ struct Swapchain {
+     }
+ };
+ 
++struct CursorSwapchain {
++    uint32_t width = kCursorBufferSize;
++    uint32_t height = kCursorBufferSize;
++    uint32_t drm_format = kDrmFormatAbgr8888;
++    SwapchainSlot slots[kCursorSlotCount];
++
++    ~CursorSwapchain() {
++        for (uint32_t i = 0; i < kCursorSlotCount; ++i) {
++            if (slots[i].ahb) {
++                AHardwareBuffer_release(slots[i].ahb);
++                slots[i].ahb = nullptr;
++            }
++            slots[i].dmabuf_fd = -1;
++        }
++    }
++};
++
+ struct SurfaceControlHolder {
++    struct PlaneState {
++        ASurfaceControl* sc = nullptr;
++        bool props_applied = false;
++        bool active = false;
++        bool opaque = false;
++        uint32_t latched_buf_id = 0;
++        int32_t src_x = 0;
++        int32_t src_y = 0;
++        int32_t src_w = -1;
++        int32_t src_h = -1;
++        int32_t dst_x = 0;
++        int32_t dst_y = 0;
++        int32_t dst_w = -1;
++        int32_t dst_h = -1;
++        float alpha = -1.0f;
++    };
++
+     ANativeWindow* anw = nullptr;
+-    ASurfaceControl* sc = nullptr;
++    ASurfaceControl* sc = nullptr;       // Pure parent container (never owns a buffer directly)
++    ASurfaceControl* main_sc = nullptr;  // Child Z=0 layer for GL swapchain / 1-plane direct
++    ASurfaceControl* cursor_sc = nullptr;
++    bool cursor_props_applied = false;
++    bool cursor_visible = false;
++    PlaneState planes[kMaxDirectPlanes];
+     int32_t dst_w = static_cast<int32_t>(kDefaultWidth);
+     int32_t dst_h = static_cast<int32_t>(kDefaultHeight);
+     bool has_presented_buffer = false;
++    bool main_props_applied = false;
+     std::shared_ptr<Swapchain> active_swapchain;
+     float voted_fps = 0.0f;
+     bool static_props_applied = false;
+@@ -681,6 +790,20 @@ struct SurfaceControlHolder {
+     int32_t applied_dst_h = -1;
+ 
+     ~SurfaceControlHolder() {
++        if (cursor_sc) {
++            ASurfaceControl_release(cursor_sc);
++            cursor_sc = nullptr;
++        }
++        for (uint32_t p = 0; p < kMaxDirectPlanes; ++p) {
++            if (planes[p].sc) {
++                ASurfaceControl_release(planes[p].sc);
++                planes[p].sc = nullptr;
++            }
++        }
++        if (main_sc) {
++            ASurfaceControl_release(main_sc);
++            main_sc = nullptr;
++        }
+         if (sc) {
+             ASurfaceControl_release(sc);
+             sc = nullptr;
+@@ -696,8 +819,22 @@ struct DirectBufHolder {
+     AHardwareBuffer* ahb = nullptr;
+     uint32_t width = 0;
+     uint32_t height = 0;
++    bool staging_upload = false;
++    int src_dmabuf_fd = -1;
++    void* src_map = nullptr;
++    size_t src_map_size = 0;
++    uint32_t src_stride_bytes = 0;
++    uint32_t dst_stride_bytes = 0;
+ 
+     ~DirectBufHolder() {
++        if (src_map && src_map != MAP_FAILED && src_map_size > 0) {
++            munmap(src_map, src_map_size);
++            src_map = nullptr;
++        }
++        if (src_dmabuf_fd >= 0) {
++            close(src_dmabuf_fd);
++            src_dmabuf_fd = -1;
++        }
+         if (ahb) {
+             AHardwareBuffer_release(ahb);
+             ahb = nullptr;
+@@ -710,10 +847,11 @@ struct DirectTemplateKey {
+     uint32_t height = 0;
+     uint32_t ahb_format = 0;
+     bool ubwc = false;
++    bool cpu_linear = false;
+ 
+     bool operator==(const DirectTemplateKey& o) const {
+         return width == o.width && height == o.height && ahb_format == o.ahb_format &&
+-               ubwc == o.ubwc;
++               ubwc == o.ubwc && cpu_linear == o.cpu_linear;
+     }
+ };
+ 
+@@ -721,7 +859,8 @@ struct DirectTemplateKeyHash {
+     size_t operator()(const DirectTemplateKey& k) const {
+         uint64_t h = (static_cast<uint64_t>(k.width) << 32) ^
+                      (static_cast<uint64_t>(k.height) << 16) ^
+-                     (static_cast<uint64_t>(k.ahb_format) << 1) ^ (k.ubwc ? 1ULL : 0ULL);
++                     (static_cast<uint64_t>(k.ahb_format) << 2) ^
++                     (k.ubwc ? 2ULL : 0ULL) ^ (k.cpu_linear ? 1ULL : 0ULL);
+         return std::hash<uint64_t>{}(h);
+     }
+ };
+@@ -729,14 +868,21 @@ struct DirectTemplateKeyHash {
+ class HwcClient;
+ struct BufferReleasePool;
+ 
++enum class BufferReleaseKind : uint8_t {
++    SwapchainSlot = 0,
++    DirectBuf = 1,
++    CursorSlot = 2,
++};
++
+ struct BufferReleaseCtx {
+     std::weak_ptr<HwcClient> client;
+     std::shared_ptr<Swapchain> swapchain;
+     std::shared_ptr<DirectBufHolder> direct_buf;
++    std::shared_ptr<CursorSwapchain> cursor_swapchain;
+     std::shared_ptr<BufferReleasePool> pool;
+     uint64_t session_id = 0;
+     uint32_t slot_index = 0;
+-    bool is_direct = false;
++    BufferReleaseKind kind = BufferReleaseKind::SwapchainSlot;
+     int pool_index = -1;
+ };
+ 
+@@ -751,7 +897,9 @@ struct BufferReleasePool {
+                                      std::weak_ptr<HwcClient> client,
+                                      const std::shared_ptr<Swapchain>& sc,
+                                      const std::shared_ptr<DirectBufHolder>& direct_buf,
+-                                     uint64_t session_id, uint32_t slot_index, bool is_direct) {
++                                     const std::shared_ptr<CursorSwapchain>& cursor_sc,
++                                     uint64_t session_id, uint32_t slot_index,
++                                     BufferReleaseKind kind) {
+         if (pool) {
+             for (size_t i = 0; i < pool->entries.size(); ++i) {
+                 bool expected = false;
+@@ -761,10 +909,11 @@ struct BufferReleasePool {
+                     c.client = std::move(client);
+                     c.swapchain = sc;
+                     c.direct_buf = direct_buf;
++                    c.cursor_swapchain = cursor_sc;
+                     c.pool = pool;
+                     c.session_id = session_id;
+                     c.slot_index = slot_index;
+-                    c.is_direct = is_direct;
++                    c.kind = kind;
+                     c.pool_index = static_cast<int>(i);
+                     return &c;
+                 }
+@@ -774,9 +923,11 @@ struct BufferReleasePool {
+         heap_ctx->client = std::move(client);
+         heap_ctx->swapchain = sc;
+         heap_ctx->direct_buf = direct_buf;
++        heap_ctx->cursor_swapchain = cursor_sc;
++        heap_ctx->pool = nullptr;
+         heap_ctx->session_id = session_id;
+         heap_ctx->slot_index = slot_index;
+-        heap_ctx->is_direct = is_direct;
++        heap_ctx->kind = kind;
+         heap_ctx->pool_index = -1;
+         return heap_ctx;
+     }
+@@ -791,9 +942,10 @@ struct BufferReleasePool {
+             ctx->client.reset();
+             ctx->swapchain.reset();
+             ctx->direct_buf.reset();
++            ctx->cursor_swapchain.reset();
+             ctx->session_id = 0;
+             ctx->slot_index = 0;
+-            ctx->is_direct = false;
++            ctx->kind = BufferReleaseKind::SwapchainSlot;
+             ctx->pool_index = -1;
+             keep_pool->entries[static_cast<size_t>(idx)].in_use.store(false,
+                                                                       std::memory_order_release);
+@@ -831,6 +983,7 @@ public:
+         Stop();
+         CloseAdpfSession();
+         ClearDirectBuffers();
++        active_cursor_swapchain_.reset();
+         active_swapchain_.reset();
+         {
+             std::lock_guard<std::mutex> lk(perf_sock_mutex_);
+@@ -992,6 +1145,7 @@ public:
+             input_thread_.join();
+         }
+         CloseAdpfSession();
++        ClearNightLightIfActive();
+         choreo_tid_.store(0, std::memory_order_release);
+         display_tid_.store(0, std::memory_order_release);
+         input_tid_.store(0, std::memory_order_release);
+@@ -1166,18 +1320,24 @@ public:
+             sc_holder_->dst_h = height;
+             sc_holder_->applied_dst_w = -1;
+             sc_holder_->applied_dst_h = -1;
+-            if (!sc_holder_->has_presented_buffer || !sc_holder_->active_swapchain) {
++            for (uint32_t p = 0; p < kMaxDirectPlanes; ++p) {
++                sc_holder_->planes[p].dst_w = -1;
++                sc_holder_->planes[p].dst_h = -1;
++            }
++            if (!sc_holder_->main_sc || !sc_holder_->active_swapchain) {
++                WakeVsync();
+                 return;
+             }
+             holder = sc_holder_;
+             sc = sc_holder_->active_swapchain;
++            ASurfaceTransaction* tx = ASurfaceTransaction_create();
++            ARect src{0, 0, static_cast<int32_t>(sc->width), static_cast<int32_t>(sc->height)};
++            ARect dst{0, 0, width, height};
++            ASurfaceTransaction_setGeometry(tx, holder->main_sc, src, dst,
++                                            ANATIVEWINDOW_TRANSFORM_IDENTITY);
++            ASurfaceTransaction_apply(tx);
++            ASurfaceTransaction_delete(tx);
+         }
+-        ASurfaceTransaction* tx = ASurfaceTransaction_create();
+-        ARect src{0, 0, static_cast<int32_t>(sc->width), static_cast<int32_t>(sc->height)};
+-        ARect dst{0, 0, width, height};
+-        ASurfaceTransaction_setGeometry(tx, holder->sc, src, dst, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+-        ASurfaceTransaction_apply(tx);
+-        ASurfaceTransaction_delete(tx);
+         WakeVsync();
+     }
+ 
+@@ -1266,6 +1426,67 @@ public:
+         }
+     }
+ 
++    bool SendSysctrlJsonLineLocked(const char* msg, size_t len, bool allow_retry) {
++        if (sysctrl_app_sock_path_.empty() ||
++            sysctrl_app_sock_path_.size() >= sizeof(sockaddr_un::sun_path)) {
++            return false;
++        }
++        for (int attempt = 0; attempt < (allow_retry ? 2 : 1); ++attempt) {
++            if (perf_sock_fd_ < 0) {
++                int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++                if (fd < 0) {
++                    return false;
++                }
++                sockaddr_un addr{};
++                addr.sun_family = AF_UNIX;
++                memcpy(addr.sun_path, sysctrl_app_sock_path_.data(), sysctrl_app_sock_path_.size());
++                socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
++                                                            sysctrl_app_sock_path_.size() + 1);
++                if (connect(fd, reinterpret_cast<const sockaddr*>(&addr), addr_len) != 0 &&
++                    errno != EINPROGRESS) {
++                    close(fd);
++                    return false;
++                }
++                perf_sock_fd_ = fd;
++            }
++            ssize_t n = send(perf_sock_fd_, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL);
++            if (n == static_cast<ssize_t>(len)) {
++                return true;
++            }
++            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS)) {
++                return false;
++            }
++            CloseFdSafe(&perf_sock_fd_);
++        }
++        return false;
++    }
++
++    void SendSysctrlNightLight(bool active, uint32_t temperature, float r, float g, float b) {
++        if (sysctrl_app_sock_path_.empty()) {
++            return;
++        }
++        const uint32_t clamped_temp = std::clamp<uint32_t>(temperature, 1000u, 6500u);
++        const float cr = std::clamp(r, 0.0f, 1.0f);
++        const float cg = std::clamp(g, 0.0f, 1.0f);
++        const float cb = std::clamp(b, 0.0f, 1.0f);
++        char msg[256];
++        int len = snprintf(msg, sizeof(msg),
++                           "{\"id\":0,\"method\":\"set_night_light_cct\",\"quiet\":true,"
++                           "\"params\":{\"active\":%s,\"temperature\":%u,\"r\":%.4f,\"g\":%.4f,\"b\":%.4f}}\n",
++                           active ? "true" : "false", clamped_temp, cr, cg, cb);
++        if (len <= 0 || static_cast<size_t>(len) >= sizeof(msg)) {
++            return;
++        }
++        std::lock_guard<std::mutex> lk(perf_sock_mutex_);
++        (void)SendSysctrlJsonLineLocked(msg, static_cast<size_t>(len), /*allow_retry=*/true);
++    }
++
++    void ClearNightLightIfActive() {
++        if (night_light_active_.exchange(false, std::memory_order_acq_rel)) {
++            SendSysctrlNightLight(false, 6500u, 1.0f, 1.0f, 1.0f);
++        }
++    }
++
+     void MaybeNotifySysctrlPerfBurst(uint64_t now) {
+         if (!visible_.load(std::memory_order_acquire) || sysctrl_app_sock_path_.empty()) {
+             return;
+@@ -1282,33 +1503,9 @@ public:
+         if (!lk.owns_lock()) {
+             return;
+         }
+-        if (perf_sock_fd_ < 0) {
+-            if (sysctrl_app_sock_path_.size() >= sizeof(sockaddr_un::sun_path)) {
+-                return;
+-            }
+-            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+-            if (fd < 0) {
+-                return;
+-            }
+-            sockaddr_un addr{};
+-            addr.sun_family = AF_UNIX;
+-            memcpy(addr.sun_path, sysctrl_app_sock_path_.data(), sysctrl_app_sock_path_.size());
+-            socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+-                                                   sysctrl_app_sock_path_.size() + 1);
+-            if (connect(fd, reinterpret_cast<const sockaddr*>(&addr), len) != 0 &&
+-                errno != EINPROGRESS) {
+-                close(fd);
+-                return;
+-            }
+-            perf_sock_fd_ = fd;
+-        }
+         static constexpr char kBurstMsg[] =
+                 "{\"id\":0,\"method\":\"perf_burst\",\"quiet\":true,\"params\":{\"durationMs\":800}}\n";
+-        ssize_t n = send(perf_sock_fd_, kBurstMsg, sizeof(kBurstMsg) - 1,
+-                         MSG_DONTWAIT | MSG_NOSIGNAL);
+-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINPROGRESS) {
+-            CloseFdSafe(&perf_sock_fd_);
+-        }
++        (void)SendSysctrlJsonLineLocked(kBurstMsg, sizeof(kBurstMsg) - 1, /*allow_retry=*/false);
+     }
+ 
+     void MarkInputActivity(bool wake_looper) {
+@@ -1607,6 +1804,77 @@ private:
+         return sc;
+     }
+ 
++    std::shared_ptr<CursorSwapchain> AllocateCursorSwapchain() {
++        auto csc = std::make_shared<CursorSwapchain>();
++        csc->width = kCursorBufferSize;
++        csc->height = kCursorBufferSize;
++        csc->drm_format = kDrmFormatAbgr8888;
++
++        const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
++                               AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                               AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
++
++        for (uint32_t i = 0; i < kCursorSlotCount; ++i) {
++            AHardwareBuffer_Desc desc{};
++            desc.width = kCursorBufferSize;
++            desc.height = kCursorBufferSize;
++            desc.layers = 1;
++            desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++            desc.usage = usage;
++
++            AHardwareBuffer* ahb = nullptr;
++            int rc = AHardwareBuffer_allocate(&desc, &ahb);
++            if (rc != 0 || !ahb) {
++                ALOGW("AllocateCursorSwapchain slot %u failed rc=%d", i, rc);
++                return nullptr;
++            }
++            AHardwareBuffer_Desc actual{};
++            AHardwareBuffer_describe(ahb, &actual);
++            const native_handle_t* nh = AHardwareBuffer_getNativeHandle(ahb);
++            if (!nh || nh->numFds < 1 || nh->data[0] < 0) {
++                AHardwareBuffer_release(ahb);
++                return nullptr;
++            }
++            bool is_ubwc = false;
++            if (nh->numInts >= 8 && nh->data[nh->numFds + 0] == kQtiPrivateHandleMagic) {
++                uint32_t qti_flags = static_cast<uint32_t>(nh->data[nh->numFds + 1]);
++                is_ubwc = ((qti_flags & kQtiPrivFlagsUbwcAligned) != 0);
++            }
++            csc->slots[i].ahb = ahb;
++            csc->slots[i].dmabuf_fd = nh->data[0];
++            csc->slots[i].stride_bytes = actual.stride * 4u;
++            csc->slots[i].offset_bytes = 0;
++            csc->slots[i].drm_modifier = is_ubwc ? kDrmModQcomCompressed : kDrmModLinear;
++        }
++        ALOGI("Allocated %u hardware cursor slots (%ux%u stride=%uB mod=0x%llx)",
++              kCursorSlotCount, csc->width, csc->height, csc->slots[0].stride_bytes,
++              static_cast<unsigned long long>(csc->slots[0].drm_modifier));
++        return csc;
++    }
++
++    bool SendCursorInit(int fd, const CursorSwapchain& csc) {
++        ShwcCursorInit init{};
++        init.width = csc.width;
++        init.height = csc.height;
++        init.drm_format = csc.drm_format;
++        init.slot_count = kCursorSlotCount;
++        int fds[kCursorSlotCount];
++        for (uint32_t i = 0; i < kCursorSlotCount; ++i) {
++            fds[i] = csc.slots[i].dmabuf_fd;
++            init.slots[i].stride_bytes = csc.slots[i].stride_bytes;
++            init.slots[i].offset_bytes = csc.slots[i].offset_bytes;
++            init.slots[i].drm_modifier = csc.slots[i].drm_modifier;
++        }
++        ShwcMsgHeader hdr{
++                .magic = kShwcMagic,
++                .type = kTypeCursorInit,
++                .fd_count = static_cast<uint16_t>(kCursorSlotCount),
++                .payload_len = sizeof(init),
++        };
++        std::lock_guard<std::mutex> send_lk(display_send_mutex_);
++        return SendAllMsg(fd, &hdr, sizeof(hdr), &init, sizeof(init), fds, kCursorSlotCount);
++    }
++
+     void UpdateVsyncVisibilityLocked() {
+         bool has_surface = false;
+         {
+@@ -1713,6 +1981,26 @@ private:
+         CloseFdSafe(&release_fence_fd);
+     }
+ 
++    void SendReleaseCursorSlot(uint64_t session_id, uint32_t slot_index, int release_fence_fd) {
++        if (session_id != current_session_id_.load(std::memory_order_acquire)) {
++            CloseFdSafe(&release_fence_fd);
++            return;
++        }
++        if (release_fence_fd >= 0) {
++            struct pollfd pfd {};
++            pfd.fd = release_fence_fd;
++            pfd.events = POLLIN;
++            if (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN)) {
++                CloseFdSafe(&release_fence_fd);
++            }
++        }
++        ShwcReleaseSlot rel{.slot_index = slot_index};
++        int fds[1] = {release_fence_fd};
++        size_t fd_cnt = (release_fence_fd >= 0) ? 1u : 0u;
++        SendDisplayPacket(kTypeCursorRelease, &rel, sizeof(rel), fd_cnt ? fds : nullptr, fd_cnt);
++        CloseFdSafe(&release_fence_fd);
++    }
++
+     void SendDirectBufAck(uint32_t buf_id, uint32_t status) {
+         ShwcDirectBufAck ack{.buf_id = buf_id, .status = status};
+         SendDisplayPacket(kTypeDirectBufAck, &ack, sizeof(ack), nullptr, 0);
+@@ -1730,9 +2018,10 @@ private:
+ 
+     AHardwareBuffer* GetOrAllocDirectTemplate(const std::shared_ptr<Swapchain>& session_sc,
+                                               uint32_t width, uint32_t height,
+-                                              uint32_t ahb_format, bool want_ubwc) {
+-        if (session_sc && session_sc->width == width && session_sc->height == height &&
+-            session_sc->slots[0].ahb) {
++                                              uint32_t ahb_format, bool want_ubwc,
++                                              bool cpu_linear = false) {
++        if (!cpu_linear && session_sc && session_sc->width == width &&
++            session_sc->height == height && session_sc->slots[0].ahb) {
+             const uint32_t sc_fmt = (session_sc->drm_format == kDrmFormatXbgr8888)
+                                             ? AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM
+                                             : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+@@ -1741,15 +2030,26 @@ private:
+                 return session_sc->slots[0].ahb;
+             }
+         }
+-        DirectTemplateKey key{width, height, ahb_format, want_ubwc};
++        DirectTemplateKey key{width, height, ahb_format, want_ubwc, cpu_linear};
+         auto it = direct_templates_.find(key);
+         if (it != direct_templates_.end()) {
+             return it->second;
+         }
+-        uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+-                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+-                         AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+-        if (want_ubwc) {
++        if (direct_templates_.size() >= kMaxDirectTemplates) {
++            for (auto& kv : direct_templates_) {
++                if (kv.second) {
++                    AHardwareBuffer_release(kv.second);
++                }
++            }
++            direct_templates_.clear();
++        }
++        uint64_t usage = cpu_linear
++                                 ? (AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
++                                    AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
++                                 : (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
++                                    AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                                    AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
++        if (want_ubwc && !cpu_linear) {
+             usage |= AHARDWAREBUFFER_USAGE_VENDOR_0;
+         }
+         AHardwareBuffer_Desc desc{};
+@@ -1793,6 +2093,47 @@ private:
+         return true;
+     }
+ 
++    static bool RefreshStagingDirectBuf(const DirectBufHolder& h) {
++        if (!h.staging_upload || !h.ahb || !h.src_map || h.src_map == MAP_FAILED ||
++            h.src_dmabuf_fd < 0 || h.width == 0 || h.height == 0) {
++            return false;
++        }
++        // Wait briefly for the client's implicit dma_resv GPU write fence on the dmabuf.
++        struct pollfd pfd {};
++        pfd.fd = h.src_dmabuf_fd;
++        pfd.events = POLLIN;
++        (void)poll(&pfd, 1, 8);
++
++        struct dma_buf_sync start_r{.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
++        (void)ioctl(h.src_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &start_r);
++
++        void* dst_ptr = nullptr;
++        const int lrc = AHardwareBuffer_lock(h.ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1,
++                                             nullptr, &dst_ptr);
++        if (lrc != 0 || !dst_ptr) {
++            struct dma_buf_sync end_r{.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
++            (void)ioctl(h.src_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &end_r);
++            return false;
++        }
++
++        const size_t row_bytes = static_cast<size_t>(h.width) * 4u;
++        const auto* src_base = static_cast<const uint8_t*>(h.src_map);
++        auto* dst_base = static_cast<uint8_t*>(dst_ptr);
++        if (h.src_stride_bytes == h.dst_stride_bytes && h.src_stride_bytes >= row_bytes) {
++            memcpy(dst_base, src_base, static_cast<size_t>(h.src_stride_bytes) * h.height);
++        } else {
++            for (uint32_t y = 0; y < h.height; ++y) {
++                memcpy(dst_base + static_cast<size_t>(y) * h.dst_stride_bytes,
++                       src_base + static_cast<size_t>(y) * h.src_stride_bytes, row_bytes);
++            }
++        }
++
++        AHardwareBuffer_unlock(h.ahb, nullptr);
++        struct dma_buf_sync end_r{.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
++        (void)ioctl(h.src_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &end_r);
++        return true;
++    }
++
+     void HandleRegisterDirectBuf(const std::shared_ptr<Swapchain>& session_sc,
+                                  const ShwcRegisterDirectBuf& reg, int dmabuf_fd) {
+         auto reject = [&](const char* reason) {
+@@ -1810,8 +2151,9 @@ private:
+             return;
+         }
+         if (!session_sc || dmabuf_fd < 0 || reg.buf_id == 0 || reg.offset_bytes != 0 ||
+-            reg.width != session_sc->width || reg.height != session_sc->height) {
+-            reject("invalid params or size mismatch");
++            reg.width == 0 || reg.height == 0 || reg.width > kMaxSurfaceWidth ||
++            reg.height > kMaxSurfaceHeight) {
++            reject("invalid params or out-of-range size");
+             return;
+         }
+         if (direct_bufs_.size() >= kMaxDirectBufs && direct_bufs_.find(reg.buf_id) == direct_bufs_.end()) {
+@@ -1848,8 +2190,8 @@ private:
+             return;
+         }
+ 
+-        AHardwareBuffer* tmpl_ahb =
+-                GetOrAllocDirectTemplate(session_sc, reg.width, reg.height, ahb_format, want_ubwc);
++        AHardwareBuffer* tmpl_ahb = GetOrAllocDirectTemplate(
++                session_sc, reg.width, reg.height, ahb_format, want_ubwc, /*cpu_linear=*/false);
+         if (!tmpl_ahb) {
+             reject("template AHardwareBuffer allocation failed");
+             return;
+@@ -1857,6 +2199,61 @@ private:
+ 
+         AHardwareBuffer_Desc tmpl_desc{};
+         AHardwareBuffer_describe(tmpl_ahb, &tmpl_desc);
++        // For linear dmabufs (e.g. Plasma Vulkan WSI ARGB8888/XRGB8888), Adreno GPU-readable
++        // usage pads width (e.g. 2560 -> 2624) while Mesa uses exact 256B-aligned stride.
++        // Cloning without GPU_SAMPLED_IMAGE causes SurfaceFlinger RenderEngine & screencap to
++        // black out the layer ("not gpu readable"). Instead, back mismatched linear planes with a
++        // GPU-readable B8G8R8A8_UNORM AHB (0x930) refreshed ONLY when the plane actually updates
++        // (0.000ms during steady-state Chrome scrolling/video via kPlaneFlagReuseBuf!).
++        if (!want_ubwc && tmpl_desc.stride * 4u != reg.stride_bytes) {
++            const off_t src_sz = lseek(dmabuf_fd, 0, SEEK_END);
++            const size_t min_bytes = static_cast<size_t>(reg.stride_bytes) * reg.height;
++            if (src_sz <= 0 || static_cast<size_t>(src_sz) < min_bytes ||
++                reg.stride_bytes < reg.width * 4u) {
++                reject("linear staging dmabuf too small");
++                return;
++            }
++            void* mapped = mmap(nullptr, static_cast<size_t>(src_sz), PROT_READ, MAP_SHARED,
++                                dmabuf_fd, 0);
++            if (mapped == MAP_FAILED) {
++                reject("linear staging dmabuf mmap failed");
++                return;
++            }
++            AHardwareBuffer_Desc stg_desc{};
++            stg_desc.width = reg.width;
++            stg_desc.height = reg.height;
++            stg_desc.layers = 1;
++            stg_desc.format = ahb_format;
++            stg_desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                             AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
++                             AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
++            AHardwareBuffer* stg_ahb = nullptr;
++            if (AHardwareBuffer_allocate(&stg_desc, &stg_ahb) != 0 || !stg_ahb) {
++                munmap(mapped, static_cast<size_t>(src_sz));
++                reject("linear staging AHardwareBuffer_allocate failed");
++                return;
++            }
++            AHardwareBuffer_Desc stg_actual{};
++            AHardwareBuffer_describe(stg_ahb, &stg_actual);
++            auto holder = std::make_shared<DirectBufHolder>();
++            holder->ahb = stg_ahb;
++            holder->width = reg.width;
++            holder->height = reg.height;
++            holder->staging_upload = true;
++            holder->src_dmabuf_fd = dmabuf_fd;
++            holder->src_map = mapped;
++            holder->src_map_size = static_cast<size_t>(src_sz);
++            holder->src_stride_bytes = reg.stride_bytes;
++            holder->dst_stride_bytes = stg_actual.stride * 4u;
++            dmabuf_fd = -1;  // ownership transferred to holder
++            direct_bufs_[reg.buf_id] = std::move(holder);
++            ALOGI("Direct scanout registered staging buf_id=%u (%ux%u fmt=0x%x srcStride=%u "
++                  "dstStride=%u size=%lld)",
++                  reg.buf_id, reg.width, reg.height, reg.drm_format, reg.stride_bytes,
++                  stg_actual.stride * 4u, static_cast<long long>(src_sz));
++            SendDirectBufAck(reg.buf_id, 1u);
++            return;
++        }
+         tmpl_desc.rfu0 = 0;
+         tmpl_desc.rfu1 = 0;
+         const native_handle_t* tmpl_nh = AHardwareBuffer_getNativeHandle(tmpl_ahb);
+@@ -1872,18 +2269,64 @@ private:
+             return;
+         }
+         if (tmpl_desc.stride * 4u != reg.stride_bytes) {
++            ALOGW("Direct scanout stride mismatch buf_id=%u: client=%uB tmpl=%uB",
++                  reg.buf_id, reg.stride_bytes, tmpl_desc.stride * 4u);
+             reject("stride mismatch with QTI template");
+             return;
+         }
+ 
+         const off_t client_size = lseek(dmabuf_fd, 0, SEEK_END);
+-        const off_t tmpl_size = lseek(tmpl_nh->data[0], 0, SEEK_END);
++        off_t tmpl_size = lseek(tmpl_nh->data[0], 0, SEEK_END);
++        uint32_t tmpl_height = reg.height;
++        // QTI Gralloc4 validateBufferSize() requires exact size == ion_fd_size.
++        // Mesa Turnip linear dmabufs (e.g. Plasma panel ARGB8888) may pad allocation height beyond
++        // reg.height (e.g. 55 -> 76 rows). Match the exact dmabuf byte size via a taller linear
++        // template while preserving holder->height = reg.height and cropping to srcRect in HWC.
++        if (!want_ubwc && client_size > tmpl_size && reg.stride_bytes > 0) {
++            const uint32_t h_floor = static_cast<uint32_t>(client_size / reg.stride_bytes);
++            const uint32_t h_ceil =
++                    static_cast<uint32_t>((client_size + reg.stride_bytes - 1) / reg.stride_bytes);
++            const uint32_t try_heights[2] = {h_floor, h_ceil};
++            for (uint32_t h_try : try_heights) {
++                if (h_try < reg.height || h_try > kMaxSurfaceHeight || h_try == tmpl_height) {
++                    continue;
++                }
++                AHardwareBuffer* sized_tmpl = GetOrAllocDirectTemplate(
++                        session_sc, reg.width, h_try, ahb_format, false, /*cpu_linear=*/true);
++                if (!sized_tmpl) {
++                    continue;
++                }
++                AHardwareBuffer_Desc sized_desc{};
++                AHardwareBuffer_describe(sized_tmpl, &sized_desc);
++                sized_desc.rfu0 = 0;
++                sized_desc.rfu1 = 0;
++                const native_handle_t* sized_nh = AHardwareBuffer_getNativeHandle(sized_tmpl);
++                if (!sized_nh || sized_nh->numFds != 2 || sized_nh->numInts < 24 ||
++                    sized_nh->data[2] != kQtiPrivateHandleMagic) {
++                    continue;
++                }
++                const off_t sized_bytes = lseek(sized_nh->data[0], 0, SEEK_END);
++                if (sized_desc.stride * 4u == reg.stride_bytes && sized_bytes == client_size) {
++                    tmpl_ahb = sized_tmpl;
++                    tmpl_desc = sized_desc;
++                    tmpl_nh = sized_nh;
++                    tmpl_size = sized_bytes;
++                    tmpl_height = h_try;
++                    break;
++                }
++            }
++        }
+         if (client_size <= 0 || tmpl_size <= 0 || client_size != tmpl_size) {
++            ALOGW("Direct scanout size mismatch buf_id=%u (%ux%u tmpl_h=%u fmt=0x%x): "
++                  "client=%lld tmpl=%lld stride=%u ubwc=%d",
++                  reg.buf_id, reg.width, reg.height, tmpl_height, reg.drm_format,
++                  static_cast<long long>(client_size), static_cast<long long>(tmpl_size),
++                  reg.stride_bytes, want_ubwc ? 1 : 0);
+             reject("dmabuf size mismatch with QTI template");
+             return;
+         }
+         if (tmpl_nh->data[6] != static_cast<int>(reg.width) ||
+-            tmpl_nh->data[7] != static_cast<int>(reg.height) ||
++            tmpl_nh->data[7] != static_cast<int>(tmpl_height) ||
+             static_cast<uint32_t>(tmpl_nh->data[15]) != static_cast<uint32_t>(tmpl_size)) {
+             reject("QTI private_handle_t layout invariant failed");
+             return;
+@@ -1940,8 +2383,11 @@ private:
+         CloseFdSafe(&dmabuf_fd);
+ 
+         if (rc != 0 || !imported_ahb) {
+-            ALOGW("Direct scanout AHardwareBuffer_createFromHandle failed rc=%d buf_id=%u", rc,
+-                  reg.buf_id);
++            ALOGW("Direct scanout AHardwareBuffer_createFromHandle failed rc=%d buf_id=%u "
++                  "(%ux%u tmpl_h=%u fmt=0x%x stride=%u client=%lld tmpl=%lld)",
++                  rc, reg.buf_id, reg.width, reg.height, tmpl_height, reg.drm_format,
++                  reg.stride_bytes, static_cast<long long>(client_size),
++                  static_cast<long long>(tmpl_size));
+             SendDirectBufAck(reg.buf_id, 0u);
+             return;
+         }
+@@ -1971,11 +2417,13 @@ private:
+         auto client = ctx->client.lock();
+         const uint64_t session_id = ctx->session_id;
+         const uint32_t slot_index = ctx->slot_index;
+-        const bool is_direct = ctx->is_direct;
++        const BufferReleaseKind kind = ctx->kind;
+         BufferReleasePool::Release(ctx);
+         if (client) {
+-            if (is_direct) {
++            if (kind == BufferReleaseKind::DirectBuf) {
+                 client->SendReleaseDirectBuf(session_id, slot_index, release_fence_fd);
++            } else if (kind == BufferReleaseKind::CursorSlot) {
++                client->SendReleaseCursorSlot(session_id, slot_index, release_fence_fd);
+             } else {
+                 client->SendReleaseSlot(session_id, slot_index, release_fence_fd);
+             }
+@@ -2014,45 +2462,80 @@ private:
+         OnActivityWake(false);
+         UpdateAdaptiveInputState(now);
+ 
++        if (is_direct && direct_buf && direct_buf->staging_upload) {
++            RefreshStagingDirectBuf(*direct_buf);
++        }
++
+         const int32_t src_w = static_cast<int32_t>(is_direct ? direct_buf->width : session_sc->width);
+         const int32_t src_h =
+                 static_cast<int32_t>(is_direct ? direct_buf->height : session_sc->height);
+ 
+         std::shared_ptr<SurfaceControlHolder> holder;
++        ASurfaceControl* main_layer = nullptr;
+         int32_t dst_w = src_w;
+         int32_t dst_h = src_h;
+         float desired_vote_fps = GetActiveVoteFps();
+         bool need_vote = false;
+-        bool need_static_props = false;
++        bool need_parent_show = false;
++        bool need_main_init = false;
+         bool need_geometry = false;
++        ASurfaceControl* planes_to_destroy[kMaxDirectPlanes] = {};
+         {
+             std::lock_guard<std::mutex> lk(surface_mutex_);
+             if (visible_.load(std::memory_order_acquire) && sc_holder_ && sc_holder_->sc) {
+                 holder = sc_holder_;
+-                holder->has_presented_buffer = true;
+-                holder->active_swapchain = session_sc;
+-                dst_w = holder->dst_w;
+-                dst_h = holder->dst_h;
+-                if (holder->voted_fps != desired_vote_fps) {
+-                    holder->voted_fps = desired_vote_fps;
+-                    need_vote = true;
++                if (!holder->main_sc) {
++                    holder->main_sc = ASurfaceControl_create(holder->sc, "ShengLinuxMain");
++                    if (!holder->main_sc) {
++                        ALOGE("ASurfaceControl_create(ShengLinuxMain) failed");
++                        holder.reset();
++                    } else {
++                        holder->main_props_applied = false;
++                        holder->applied_src_w = -1;
++                        holder->applied_src_h = -1;
++                        holder->applied_dst_w = -1;
++                        holder->applied_dst_h = -1;
++                    }
++                }
++                if (holder) {
++                    main_layer = holder->main_sc;
++                    holder->has_presented_buffer = true;
++                    holder->active_swapchain = session_sc;
++                    dst_w = holder->dst_w;
++                    dst_h = holder->dst_h;
++                    if (holder->voted_fps != desired_vote_fps) {
++                        holder->voted_fps = desired_vote_fps;
++                        need_vote = true;
++                    }
++                    fps_vote_dropped_.store(false, std::memory_order_release);
++                    need_parent_show = !holder->static_props_applied;
++                    holder->static_props_applied = true;
++                    need_main_init = !holder->main_props_applied;
++                    holder->main_props_applied = true;
++                    need_geometry = need_main_init ||
++                                    holder->applied_src_w != src_w ||
++                                    holder->applied_src_h != src_h ||
++                                    holder->applied_dst_w != dst_w ||
++                                    holder->applied_dst_h != dst_h;
++                    holder->applied_src_w = src_w;
++                    holder->applied_src_h = src_h;
++                    holder->applied_dst_w = dst_w;
++                    holder->applied_dst_h = dst_h;
++                    // Reparent & destroy plane child layers instead of setBuffer(nullptr):
++                    // Android 16 Layer::setBuffer(nullptr) wipes releaseBufferListener without
++                    // firing OnBufferRelease, whereas Layer::~Layer() on reparent(nullptr)
++                    // guarantees OnBufferRelease fires with the exact hardware retire fence.
++                    for (uint32_t p = 0; p < kMaxDirectPlanes; ++p) {
++                        if (holder->planes[p].sc) {
++                            planes_to_destroy[p] = holder->planes[p].sc;
++                            holder->planes[p] = SurfaceControlHolder::PlaneState{};
++                        }
++                    }
+                 }
+-                fps_vote_dropped_.store(false, std::memory_order_release);
+-                need_static_props = !holder->static_props_applied;
+-                need_geometry = need_static_props ||
+-                                holder->applied_src_w != src_w ||
+-                                holder->applied_src_h != src_h ||
+-                                holder->applied_dst_w != dst_w ||
+-                                holder->applied_dst_h != dst_h;
+-                holder->static_props_applied = true;
+-                holder->applied_src_w = src_w;
+-                holder->applied_src_h = src_h;
+-                holder->applied_dst_w = dst_w;
+-                holder->applied_dst_h = dst_h;
+             }
+         }
+ 
+-        if (!holder) {
++        if (!holder || !main_layer) {
+             CloseFdSafe(&render_fence_fd);
+             if (is_direct) {
+                 SendReleaseDirectBuf(session_id, id_or_slot, -1);
+@@ -2063,23 +2546,36 @@ private:
+         }
+ 
+         ASurfaceTransaction* tx = ASurfaceTransaction_create();
+-        if (need_static_props) {
++        for (uint32_t p = 0; p < kMaxDirectPlanes; ++p) {
++            if (planes_to_destroy[p]) {
++                ASurfaceTransaction_setVisibility(tx, planes_to_destroy[p],
++                                                  ASURFACE_TRANSACTION_VISIBILITY_HIDE);
++                ASurfaceTransaction_reparent(tx, planes_to_destroy[p], nullptr);
++            }
++        }
++        if (need_parent_show) {
+             ASurfaceTransaction_setVisibility(tx, holder->sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+-            ASurfaceTransaction_setBufferTransparency(tx, holder->sc,
++        }
++        if (need_main_init) {
++            ASurfaceTransaction_setZOrder(tx, main_layer, 0);
++            ASurfaceTransaction_setVisibility(tx, main_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
++            ASurfaceTransaction_setBufferTransparency(tx, main_layer,
+                                                       ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+-            ASurfaceTransaction_setBufferDataSpace(tx, holder->sc, ADATASPACE_SRGB);
++            ASurfaceTransaction_setBufferDataSpace(tx, main_layer, ADATASPACE_SRGB);
+         }
+ 
+         if (need_geometry) {
+             ARect src{0, 0, src_w, src_h};
+             ARect dst{0, 0, dst_w, dst_h};
+-            ASurfaceTransaction_setGeometry(tx, holder->sc, src, dst,
++            ASurfaceTransaction_setGeometry(tx, main_layer, src, dst,
+                                             ANATIVEWINDOW_TRANSFORM_IDENTITY);
+         }
+ 
+-        auto* rel_ctx = BufferReleasePool::Acquire(release_pool_, weak_from_this(), session_sc,
+-                                                   direct_buf, session_id, id_or_slot, is_direct);
+-        ASurfaceTransaction_setBufferWithRelease(tx, holder->sc, ahb, render_fence_fd, rel_ctx,
++        auto* rel_ctx = BufferReleasePool::Acquire(
++                release_pool_, weak_from_this(), session_sc, direct_buf, nullptr, session_id,
++                id_or_slot,
++                is_direct ? BufferReleaseKind::DirectBuf : BufferReleaseKind::SwapchainSlot);
++        ASurfaceTransaction_setBufferWithRelease(tx, main_layer, ahb, render_fence_fd, rel_ctx,
+                                                  &HwcClient::OnBufferRelease);
+         // ASurfaceTransaction_setBufferWithRelease takes ownership of render_fence_fd.
+ 
+@@ -2090,12 +2586,12 @@ private:
+             int32_t b = std::min<int32_t>(src_h, dmg_y + dmg_h);
+             if (r > l && b > t) {
+                 ARect dmg{l, t, r, b};
+-                ASurfaceTransaction_setDamageRegion(tx, holder->sc, &dmg, 1);
++                ASurfaceTransaction_setDamageRegion(tx, main_layer, &dmg, 1);
+             } else {
+-                ASurfaceTransaction_setDamageRegion(tx, holder->sc, nullptr, 0);
++                ASurfaceTransaction_setDamageRegion(tx, main_layer, nullptr, 0);
+             }
+         } else {
+-            ASurfaceTransaction_setDamageRegion(tx, holder->sc, nullptr, 0);
++            ASurfaceTransaction_setDamageRegion(tx, main_layer, nullptr, 0);
+         }
+ 
+         if (need_vote) {
+@@ -2119,6 +2615,12 @@ private:
+         ASurfaceTransaction_apply(tx);
+         ASurfaceTransaction_delete(tx);
+ 
++        for (uint32_t p = 0; p < kMaxDirectPlanes; ++p) {
++            if (planes_to_destroy[p]) {
++                ASurfaceControl_release(planes_to_destroy[p]);
++            }
++        }
++
+         // Re-arm VSync pacing / wake looper only if it had gone idle.
+         if (!IsVsyncArmed()) {
+             WakeLooper();
+@@ -2155,6 +2657,367 @@ private:
+                                      pkt.dmg_w, pkt.dmg_h, render_fence_fd);
+     }
+ 
++    void HandlePresentLayers(uint64_t session_id, uint64_t config_gen,
++                             const std::shared_ptr<Swapchain>& session_sc,
++                             const ShwcPresentLayers& pkt) {
++        const uint32_t count = std::min(pkt.layer_count, kMaxDirectPlanes);
++        auto release_new_bufs = [&]() {
++            for (uint32_t p = 0; p < count; ++p) {
++                if ((pkt.layers[p].flags & kPlaneFlagReuseBuf) == 0u && pkt.layers[p].buf_id != 0) {
++                    SendReleaseDirectBuf(session_id, pkt.layers[p].buf_id, -1);
++                }
++            }
++        };
++        if (!session_sc || count == 0 || pkt.layer_count > kMaxDirectPlanes) {
++            release_new_bufs();
++            return;
++        }
++
++        std::array<std::shared_ptr<DirectBufHolder>, kMaxDirectPlanes> resolved{};
++        for (uint32_t p = 0; p < count; ++p) {
++            auto it = direct_bufs_.find(pkt.layers[p].buf_id);
++            if (it == direct_bufs_.end() || !it->second || !it->second->ahb) {
++                ALOGW("Unknown buf_id=%u in TYPE_PRESENT_LAYERS plane %u", pkt.layers[p].buf_id, p);
++                release_new_bufs();
++                return;
++            }
++            resolved[p] = it->second;
++        }
++
++        const uint64_t now = MonotonicNowNs();
++        OnActivityWake(false);
++        UpdateAdaptiveInputState(now);
++
++        std::shared_ptr<SurfaceControlHolder> holder;
++        int32_t dst_w = static_cast<int32_t>(session_sc->width);
++        int32_t dst_h = static_cast<int32_t>(session_sc->height);
++        float desired_vote_fps = GetActiveVoteFps();
++        bool need_vote = false;
++        bool need_parent_show = false;
++        ASurfaceControl* main_to_destroy = nullptr;
++
++        struct PlaneOp {
++            ASurfaceControl* sc = nullptr;
++            bool need_init = false;
++            bool need_transparency = false;
++            bool need_alpha = false;
++            bool need_geometry = false;
++            bool need_show = false;
++            bool submit_buf = false;
++            bool opaque = false;
++            float alpha = 1.0f;
++            ARect src{};
++            ARect dst{};
++        };
++        PlaneOp ops[kMaxDirectPlanes];
++        ASurfaceControl* planes_to_destroy[kMaxDirectPlanes] = {};
++        bool create_failed = false;
++
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (visible_.load(std::memory_order_acquire) && sc_holder_ && sc_holder_->sc) {
++                holder = sc_holder_;
++                holder->has_presented_buffer = true;
++                holder->active_swapchain = session_sc;
++                dst_w = holder->dst_w;
++                dst_h = holder->dst_h;
++                const float sx = static_cast<float>(dst_w) /
++                                 static_cast<float>(std::max<uint32_t>(1u, session_sc->width));
++                const float sy = static_cast<float>(dst_h) /
++                                 static_cast<float>(std::max<uint32_t>(1u, session_sc->height));
++
++                if (holder->voted_fps != desired_vote_fps) {
++                    holder->voted_fps = desired_vote_fps;
++                    need_vote = true;
++                }
++                fps_vote_dropped_.store(false, std::memory_order_release);
++
++                if (!holder->static_props_applied) {
++                    holder->static_props_applied = true;
++                    need_parent_show = true;
++                }
++
++                for (uint32_t p = 0; p < count; ++p) {
++                    auto& ps = holder->planes[p];
++                    if (!ps.sc) {
++                        char name[32];
++                        snprintf(name, sizeof(name), "ShengLinuxPlane%u", p);
++                        ps.sc = ASurfaceControl_create(holder->sc, name);
++                        if (!ps.sc) {
++                            ALOGE("ASurfaceControl_create(%s) failed", name);
++                            create_failed = true;
++                            break;
++                        }
++                        ps.props_applied = false;
++                        ps.active = false;
++                        ps.latched_buf_id = 0;
++                    }
++                    const ShwcLayerDesc& d = pkt.layers[p];
++                    const bool is_opaque = (d.flags & kPlaneFlagOpaque) != 0u;
++                    const bool reuse_req = (d.flags & kPlaneFlagReuseBuf) != 0u;
++                    const bool actually_reuse =
++                            reuse_req && ps.active && ps.latched_buf_id == d.buf_id;
++                    const float clamped_alpha = std::clamp(d.alpha, 0.0f, 1.0f);
++                    const int32_t s_dst_x = static_cast<int32_t>(std::lroundf(d.dst_x * sx));
++                    const int32_t s_dst_y = static_cast<int32_t>(std::lroundf(d.dst_y * sy));
++                    const int32_t s_dst_r =
++                            static_cast<int32_t>(std::lroundf((d.dst_x + d.dst_w) * sx));
++                    const int32_t s_dst_b =
++                            static_cast<int32_t>(std::lroundf((d.dst_y + d.dst_h) * sy));
++                    const int32_t s_dst_w = std::max<int32_t>(1, s_dst_r - s_dst_x);
++                    const int32_t s_dst_h = std::max<int32_t>(1, s_dst_b - s_dst_y);
++
++                    PlaneOp& op = ops[p];
++                    op.sc = ps.sc;
++                    op.need_init = !ps.props_applied;
++                    op.opaque = is_opaque;
++                    op.alpha = clamped_alpha;
++                    op.need_transparency = op.need_init || (ps.opaque != is_opaque);
++                    op.need_alpha = op.need_init || (std::fabs(ps.alpha - clamped_alpha) > 1e-4f);
++                    op.need_geometry = op.need_init ||
++                                       ps.src_x != d.src_x || ps.src_y != d.src_y ||
++                                       ps.src_w != d.src_w || ps.src_h != d.src_h ||
++                                       ps.dst_x != s_dst_x || ps.dst_y != s_dst_y ||
++                                       ps.dst_w != s_dst_w || ps.dst_h != s_dst_h;
++                    op.src = ARect{d.src_x, d.src_y, d.src_x + d.src_w, d.src_y + d.src_h};
++                    op.dst = ARect{s_dst_x, s_dst_y, s_dst_x + s_dst_w, s_dst_y + s_dst_h};
++                    op.need_show = !ps.active;
++                    op.submit_buf = !actually_reuse;
++
++                    ps.props_applied = true;
++                    ps.active = true;
++                    ps.opaque = is_opaque;
++                    ps.alpha = clamped_alpha;
++                    ps.latched_buf_id = d.buf_id;
++                    ps.src_x = d.src_x;
++                    ps.src_y = d.src_y;
++                    ps.src_w = d.src_w;
++                    ps.src_h = d.src_h;
++                    ps.dst_x = s_dst_x;
++                    ps.dst_y = s_dst_y;
++                    ps.dst_w = s_dst_w;
++                    ps.dst_h = s_dst_h;
++                }
++                if (!create_failed) {
++                    if (holder->main_sc) {
++                        main_to_destroy = holder->main_sc;
++                        holder->main_sc = nullptr;
++                        holder->main_props_applied = false;
++                    }
++                    for (uint32_t p = count; p < kMaxDirectPlanes; ++p) {
++                        if (holder->planes[p].sc) {
++                            planes_to_destroy[p] = holder->planes[p].sc;
++                            holder->planes[p] = SurfaceControlHolder::PlaneState{};
++                        }
++                    }
++                }
++            }
++        }
++
++        if (!holder || create_failed) {
++            release_new_bufs();
++            return;
++        }
++
++        ASurfaceTransaction* tx = ASurfaceTransaction_create();
++        if (need_parent_show) {
++            ASurfaceTransaction_setVisibility(tx, holder->sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
++        }
++        if (main_to_destroy) {
++            ASurfaceTransaction_setVisibility(tx, main_to_destroy,
++                                              ASURFACE_TRANSACTION_VISIBILITY_HIDE);
++            ASurfaceTransaction_reparent(tx, main_to_destroy, nullptr);
++        }
++
++        for (uint32_t p = 0; p < count; ++p) {
++            const PlaneOp& op = ops[p];
++            const ShwcLayerDesc& d = pkt.layers[p];
++            if (op.need_init) {
++                ASurfaceTransaction_setZOrder(tx, op.sc, static_cast<int32_t>(1 + p));
++                ASurfaceTransaction_setBufferDataSpace(tx, op.sc, ADATASPACE_SRGB);
++            }
++            if (op.need_transparency) {
++                ASurfaceTransaction_setBufferTransparency(
++                        tx, op.sc,
++                        op.opaque ? ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE
++                                  : ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
++            }
++            if (op.need_alpha) {
++                ASurfaceTransaction_setBufferAlpha(tx, op.sc, op.alpha);
++            }
++            if (op.need_geometry) {
++                ASurfaceTransaction_setGeometry(tx, op.sc, op.src, op.dst,
++                                                ANATIVEWINDOW_TRANSFORM_IDENTITY);
++            }
++            if (op.submit_buf) {
++                if (resolved[p]->staging_upload) {
++                    RefreshStagingDirectBuf(*resolved[p]);
++                }
++                auto* rel_ctx = BufferReleasePool::Acquire(
++                        release_pool_, weak_from_this(), session_sc, resolved[p], nullptr,
++                        session_id, d.buf_id, BufferReleaseKind::DirectBuf);
++                ASurfaceTransaction_setBufferWithRelease(tx, op.sc, resolved[p]->ahb, -1,
++                                                         rel_ctx, &HwcClient::OnBufferRelease);
++                if (d.dmg_w > 0 && d.dmg_h > 0) {
++                    const int32_t bw = static_cast<int32_t>(resolved[p]->width);
++                    const int32_t bh = static_cast<int32_t>(resolved[p]->height);
++                    const int32_t l = std::max<int32_t>(0, d.dmg_x);
++                    const int32_t t = std::max<int32_t>(0, d.dmg_y);
++                    const int32_t r = std::min<int32_t>(bw, d.dmg_x + d.dmg_w);
++                    const int32_t b = std::min<int32_t>(bh, d.dmg_y + d.dmg_h);
++                    if (r > l && b > t) {
++                        ARect dmg{l, t, r, b};
++                        ASurfaceTransaction_setDamageRegion(tx, op.sc, &dmg, 1);
++                    } else {
++                        ASurfaceTransaction_setDamageRegion(tx, op.sc, nullptr, 0);
++                    }
++                } else {
++                    ASurfaceTransaction_setDamageRegion(tx, op.sc, nullptr, 0);
++                }
++            }
++            if (op.need_show) {
++                ASurfaceTransaction_setVisibility(tx, op.sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
++            }
++        }
++
++        for (uint32_t p = count; p < kMaxDirectPlanes; ++p) {
++            if (planes_to_destroy[p]) {
++                ASurfaceTransaction_setVisibility(tx, planes_to_destroy[p],
++                                                  ASURFACE_TRANSACTION_VISIBILITY_HIDE);
++                ASurfaceTransaction_reparent(tx, planes_to_destroy[p], nullptr);
++            }
++        }
++
++        if (need_vote) {
++            const int8_t compat =
++                    (desired_vote_fps > 0.0f && desired_vote_fps <= kAdaptiveLowFps + 1.0f)
++                            ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
++                            : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
++            ASurfaceTransaction_setFrameRate(tx, holder->sc, desired_vote_fps, compat);
++        }
++
++        if (!allow_fps_vote_.load(std::memory_order_acquire)) {
++            uint64_t frame_num = ext_pll_frame_counter_.fetch_add(1, std::memory_order_relaxed);
++            if (frame_num < 4 || (frame_num % kExtPllSampleStride) == 0) {
++                auto* commit_ctx = new OnCommitCtx{weak_from_this(), config_gen};
++                ASurfaceTransaction_setOnCommit(tx, commit_ctx, &HwcClient::OnTransactionCommit);
++            }
++        }
++
++        ASurfaceTransaction_apply(tx);
++        ASurfaceTransaction_delete(tx);
++
++        if (main_to_destroy) {
++            ASurfaceControl_release(main_to_destroy);
++        }
++        for (uint32_t p = count; p < kMaxDirectPlanes; ++p) {
++            if (planes_to_destroy[p]) {
++                ASurfaceControl_release(planes_to_destroy[p]);
++            }
++        }
++
++        if (!IsVsyncArmed()) {
++            WakeLooper();
++        }
++    }
++
++    void HandleCursorUpdate(uint64_t session_id, const std::shared_ptr<Swapchain>& session_sc,
++                            const std::shared_ptr<CursorSwapchain>& cursor_sc,
++                            const ShwcCursorUpdate& pkt, int render_fence_fd) {
++        const bool has_buf = (pkt.has_new_buffer != 0u);
++        if (has_buf && (!cursor_sc || pkt.slot_index >= kCursorSlotCount ||
++                        !cursor_sc->slots[pkt.slot_index].ahb)) {
++            CloseFdSafe(&render_fence_fd);
++            return;
++        }
++
++        std::shared_ptr<SurfaceControlHolder> holder;
++        ASurfaceControl* cursor_layer = nullptr;
++        bool need_init = false;
++        bool need_parent_show = false;
++        float sx = 1.0f;
++        float sy = 1.0f;
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (visible_.load(std::memory_order_acquire) && sc_holder_ && sc_holder_->sc &&
++                session_sc) {
++                holder = sc_holder_;
++                sx = static_cast<float>(holder->dst_w) /
++                     static_cast<float>(std::max<uint32_t>(1u, session_sc->width));
++                sy = static_cast<float>(holder->dst_h) /
++                     static_cast<float>(std::max<uint32_t>(1u, session_sc->height));
++                if (!holder->cursor_sc && (pkt.visible != 0u || has_buf)) {
++                    holder->cursor_sc = ASurfaceControl_create(holder->sc, "ShengLinuxCursor");
++                    holder->cursor_props_applied = false;
++                }
++                cursor_layer = holder->cursor_sc;
++                if (cursor_layer) {
++                    need_init = !holder->cursor_props_applied;
++                    holder->cursor_props_applied = true;
++                    holder->cursor_visible = (pkt.visible != 0u);
++                    if (!holder->static_props_applied && pkt.visible != 0u) {
++                        holder->static_props_applied = true;
++                        need_parent_show = true;
++                    }
++                }
++            }
++        }
++
++        if (!holder || !cursor_layer) {
++            CloseFdSafe(&render_fence_fd);
++            if (has_buf) {
++                SendReleaseCursorSlot(session_id, pkt.slot_index, -1);
++            }
++            return;
++        }
++
++        ASurfaceTransaction* tx = ASurfaceTransaction_create();
++        if (need_parent_show) {
++            ASurfaceTransaction_setVisibility(tx, holder->sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
++        }
++        if (need_init) {
++            ASurfaceTransaction_setZOrder(tx, cursor_layer, 10);
++            ASurfaceTransaction_setBufferTransparency(
++                    tx, cursor_layer, ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
++            ASurfaceTransaction_setBufferDataSpace(tx, cursor_layer, ADATASPACE_SRGB);
++            ASurfaceTransaction_setBufferTransform(tx, cursor_layer,
++                                                   ANATIVEWINDOW_TRANSFORM_IDENTITY);
++            ARect crop{0, 0, static_cast<int32_t>(cursor_sc ? cursor_sc->width : kCursorBufferSize),
++                       static_cast<int32_t>(cursor_sc ? cursor_sc->height : kCursorBufferSize)};
++            ASurfaceTransaction_setCrop(tx, cursor_layer, crop);
++        }
++        if (has_buf) {
++            auto* rel_ctx = BufferReleasePool::Acquire(
++                    release_pool_, weak_from_this(), session_sc, nullptr, cursor_sc, session_id,
++                    pkt.slot_index, BufferReleaseKind::CursorSlot);
++            ASurfaceTransaction_setBufferWithRelease(tx, cursor_layer,
++                                                     cursor_sc->slots[pkt.slot_index].ahb,
++                                                     render_fence_fd, rel_ctx,
++                                                     &HwcClient::OnBufferRelease);
++            ASurfaceTransaction_setDamageRegion(tx, cursor_layer, nullptr, 0);
++        } else {
++            CloseFdSafe(&render_fence_fd);
++        }
++        if (pkt.visible != 0u) {
++            ASurfaceTransaction_setPosition(tx, cursor_layer,
++                                            static_cast<int32_t>(std::lroundf(pkt.x * sx)),
++                                            static_cast<int32_t>(std::lroundf(pkt.y * sy)));
++            ASurfaceTransaction_setScale(tx, cursor_layer, sx, sy);
++            ASurfaceTransaction_setVisibility(tx, cursor_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
++        } else {
++            ASurfaceTransaction_setVisibility(tx, cursor_layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
++        }
++        ASurfaceTransaction_apply(tx);
++        ASurfaceTransaction_delete(tx);
++    }
++
++    void HandleSetNightLight(const ShwcSetNightLight& pkt) {
++        const bool active = (pkt.active != 0u) && (pkt.temperature < 6500u);
++        night_light_active_.store(active, std::memory_order_release);
++        SendSysctrlNightLight(active, active ? pkt.temperature : 6500u,
++                              active ? pkt.r : 1.0f, active ? pkt.g : 1.0f, active ? pkt.b : 1.0f);
++    }
++
+     void DropFrameRateVoteIfIdle() {
+         const uint64_t now = MonotonicNowNs();
+         const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
+@@ -2342,6 +3205,19 @@ private:
+                 }
+                 continue;
+             }
++            if (!active_cursor_swapchain_) {
++                active_cursor_swapchain_ = AllocateCursorSwapchain();
++            }
++            std::shared_ptr<CursorSwapchain> session_cursor_sc = active_cursor_swapchain_;
++            if (session_cursor_sc && !SendCursorInit(fd, *session_cursor_sc)) {
++                ALOGW("Failed sending TYPE_CURSOR_INIT: %s", strerror(errno));
++                fail_streak++;
++                close(fd);
++                if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
++                    break;
++                }
++                continue;
++            }
+ 
+             const uint64_t connected_ns = MonotonicNowNs();
+             uint64_t sid = current_session_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
+@@ -2419,6 +3295,30 @@ private:
+                         rx.DiscardFds(hdr.fd_count);
+                         rx.ConsumeBytes(total);
+                         HandleUnregisterDirectBuf(unreg.buf_id);
++                    } else if (hdr.type == kTypePresentLayers &&
++                               hdr.payload_len == sizeof(ShwcPresentLayers)) {
++                        ShwcPresentLayers pkt{};
++                        memcpy(&pkt, payload, sizeof(pkt));
++                        rx.DiscardFds(hdr.fd_count);
++                        rx.ConsumeBytes(total);
++                        HandlePresentLayers(sid, gen, session_sc, pkt);
++                    } else if (hdr.type == kTypeCursorUpdate &&
++                               hdr.payload_len == sizeof(ShwcCursorUpdate)) {
++                        ShwcCursorUpdate pkt{};
++                        memcpy(&pkt, payload, sizeof(pkt));
++                        int fence_fd = (hdr.fd_count > 0) ? rx.PopFd() : -1;
++                        if (hdr.fd_count > 1) {
++                            rx.DiscardFds(hdr.fd_count - 1);
++                        }
++                        rx.ConsumeBytes(total);
++                        HandleCursorUpdate(sid, session_sc, session_cursor_sc, pkt, fence_fd);
++                    } else if (hdr.type == kTypeSetNightLight &&
++                               hdr.payload_len == sizeof(ShwcSetNightLight)) {
++                        ShwcSetNightLight pkt{};
++                        memcpy(&pkt, payload, sizeof(pkt));
++                        rx.DiscardFds(hdr.fd_count);
++                        rx.ConsumeBytes(total);
++                        HandleSetNightLight(pkt);
+                     } else if (hdr.type == kTypeClipboardNotify) {
+                         rx.DiscardFds(hdr.fd_count);
+                         std::vector<uint8_t> clip(payload, payload + hdr.payload_len);
+@@ -2438,6 +3338,26 @@ private:
+             }
+             rx.Clear();
+             ClearDirectBuffers();
++            ClearNightLightIfActive();
++            {
++                std::shared_ptr<SurfaceControlHolder> holder;
++                ASurfaceControl* hide_cursor = nullptr;
++                {
++                    std::lock_guard<std::mutex> lk(surface_mutex_);
++                    if (sc_holder_ && sc_holder_->cursor_sc && sc_holder_->cursor_visible) {
++                        holder = sc_holder_;
++                        hide_cursor = sc_holder_->cursor_sc;
++                        sc_holder_->cursor_visible = false;
++                    }
++                }
++                if (holder && hide_cursor) {
++                    ASurfaceTransaction* tx = ASurfaceTransaction_create();
++                    ASurfaceTransaction_setVisibility(tx, hide_cursor,
++                                                      ASURFACE_TRANSACTION_VISIBILITY_HIDE);
++                    ASurfaceTransaction_apply(tx);
++                    ASurfaceTransaction_delete(tx);
++                }
++            }
+ 
+             display_connected_.store(false, std::memory_order_release);
+             {
+@@ -2900,6 +3820,8 @@ private:
+             direct_templates_;
+     std::shared_ptr<BufferReleasePool> release_pool_;
+     std::shared_ptr<Swapchain> active_swapchain_;
++    std::shared_ptr<CursorSwapchain> active_cursor_swapchain_;
++    std::atomic<bool> night_light_active_{false};
+ 
+     std::atomic<bool> running_{false};
+     std::atomic<bool> visible_{false};

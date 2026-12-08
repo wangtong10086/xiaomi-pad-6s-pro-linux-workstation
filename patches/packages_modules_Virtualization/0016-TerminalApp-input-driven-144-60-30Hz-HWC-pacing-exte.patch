@@ -1,0 +1,1049 @@
+From c508ea11e4c34b2d3017dc64d9b6826dd8ae3c8d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:53:20 +0800
+Subject: [PATCH 16/17] TerminalApp: input-driven 144/60/30Hz HWC pacing,
+ external 120->60Hz SW pacing, and QTI direct scanout
+
+- Replaced FPS-gated adaptive refresh (which caused a self-reinforcing 144Hz Chrome rAF runaway loop) with pure input-driven pacing: instant 144Hz on touch/mouse/scroll/key, automatic 60Hz FIXED_SOURCE step-down after >=1.5s input quiet regardless of rAF rate, 30Hz after >2.5s static idle, and 14.5ms Choreographer defense-in-depth gate.
+- Added smooth 1:2 (60Hz) software timerfd pacing on external 120Hz DP monitors after >=1.5s input quiet (PLL phase-locked modulo physical 120Hz period, 1-frame snap-back on input via ext_vsync_resched_) while keeping allow_fps_vote_=false (zero SF votes / zero DP mode switches or retrains).
+- Added zero-copy direct scanout buffer import in LinuxHwcJni via QTI Gralloc4 private_handle_t cloning (AHardwareBuffer_createFromHandle + fresh 1x1 metadata dmabuf copy + monotonic id) with persist.sheng.hwc.direct_scanout=0 kill switch.
+
+Change-Id: I6b8fba7138e11e3dfd2d8d57a5bbda09d2910f2f
+---
+ android/TerminalApp/jni/linux_hwc_jni.cpp | 719 ++++++++++++++++++----
+ 1 file changed, 602 insertions(+), 117 deletions(-)
+
+diff --git a/android/TerminalApp/jni/linux_hwc_jni.cpp b/android/TerminalApp/jni/linux_hwc_jni.cpp
+index dedfbc9..93d0131 100644
+--- a/android/TerminalApp/jni/linux_hwc_jni.cpp
++++ b/android/TerminalApp/jni/linux_hwc_jni.cpp
+@@ -15,9 +15,11 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <linux/dma-buf.h>
+ #include <poll.h>
+ #include <pthread.h>
+ #include <sys/eventfd.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/resource.h>
+ #include <sys/socket.h>
+@@ -42,6 +44,7 @@
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <unordered_map>
+ #include <vector>
+ 
+ #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+@@ -64,6 +67,8 @@ constexpr uint32_t kMaxSurfaceHeight = 4096;
+ 
+ constexpr uint32_t kDrmFormatXbgr8888 = 0x34324258u;
+ constexpr uint32_t kDrmFormatAbgr8888 = 0x34324241u;
++constexpr uint32_t kDrmFormatXrgb8888 = 0x34325258u;
++constexpr uint32_t kDrmFormatArgb8888 = 0x34325241u;
+ constexpr uint64_t kDrmModLinear = 0ULL;
+ constexpr uint64_t kDrmModQcomCompressed = 0x0500000000000001ULL;
+ 
+@@ -76,17 +81,23 @@ constexpr uint16_t kTypeTouchEvent = 3;
+ constexpr uint16_t kTypeClipboardSet = 4;
+ constexpr uint16_t kTypeImeCommit = 5;
+ constexpr uint16_t kTypeUnlockedKeyMouse = 6;
++constexpr uint16_t kTypeDirectBufAck = 7;
++constexpr uint16_t kTypeReleaseDirectBuf = 8;
+ constexpr uint16_t kTypePresentFrame = 101;
+ constexpr uint16_t kTypeClipboardNotify = 102;
++constexpr uint16_t kTypeRegisterDirectBuf = 103;
++constexpr uint16_t kTypeUnregisterDirectBuf = 104;
++constexpr uint16_t kTypePresentDirectBuf = 105;
+ 
+ constexpr uint64_t kVsyncIdlePauseNs = 300000000ULL;         // 300ms (still >7 frames slack at 24fps)
+-constexpr uint64_t kFrameRateVoteDropNs = 1000000000ULL;     // 1000ms static idle -> drop to 0Hz vote
+-constexpr uint64_t kInputHighHzHoldNs = 1200000000ULL;       // 1200ms peak-Hz hold after input
+-constexpr uint64_t kLowFpsStepDownNs = 1200000000ULL;        // 1200ms steady <=62fps -> 60Hz vote
+-constexpr uint64_t kHighFpsDtThresholdNs = 14500000ULL;      // <14.5ms (~69fps) -> instant peak Hz
++constexpr uint64_t kFrameRateVoteDropNs = 1000000000ULL;     // 1000ms static idle -> drop to 0Hz vote (SF -> 30Hz)
++constexpr uint64_t kInputHighHzHoldNs = 1500000000ULL;       // 1500ms input quiet -> automatic 60Hz step-down
+ constexpr float kAdaptiveLowFps = 60.0f;
++constexpr uint64_t kAdaptiveLowPeriodNs = 16666667ULL;       // 60.00 Hz period
++constexpr uint64_t kAdaptiveLowGateMinNs = 14500000ULL;      // 60Hz defense-in-depth VSync gate (passes 60Hz 1:1)
+ constexpr uint64_t kPerfBurstPingIntervalNs = 300000000ULL;  // <=3.3Hz fire-and-forget burst ping
+ constexpr size_t kBufferReleasePoolSize = 16;
++constexpr size_t kMaxDirectBufs = 16;
+ constexpr size_t kVsyncShmSize = 4096;
+ constexpr size_t kMaxPayloadBytes = 4u * 1024u * 1024u;
+ constexpr int kMaxAncillaryFds = 8;
+@@ -134,6 +145,42 @@ struct ShwcReleaseSlot {
+ };
+ static_assert(sizeof(ShwcReleaseSlot) == 4, "ShwcReleaseSlot size mismatch");
+ 
++struct ShwcRegisterDirectBuf {
++    uint32_t buf_id;
++    uint32_t width;
++    uint32_t height;
++    uint32_t drm_format;
++    uint32_t stride_bytes;
++    uint32_t offset_bytes;
++    uint64_t drm_modifier;
++};
++static_assert(sizeof(ShwcRegisterDirectBuf) == 32, "ShwcRegisterDirectBuf size mismatch");
++
++struct ShwcUnregisterDirectBuf {
++    uint32_t buf_id;
++};
++static_assert(sizeof(ShwcUnregisterDirectBuf) == 4, "ShwcUnregisterDirectBuf size mismatch");
++
++struct ShwcPresentDirectBuf {
++    uint32_t buf_id;
++    int32_t dmg_x;
++    int32_t dmg_y;
++    int32_t dmg_w;
++    int32_t dmg_h;
++};
++static_assert(sizeof(ShwcPresentDirectBuf) == 20, "ShwcPresentDirectBuf size mismatch");
++
++struct ShwcDirectBufAck {
++    uint32_t buf_id;
++    uint32_t status;
++};
++static_assert(sizeof(ShwcDirectBufAck) == 8, "ShwcDirectBufAck size mismatch");
++
++struct ShwcReleaseDirectBuf {
++    uint32_t buf_id;
++};
++static_assert(sizeof(ShwcReleaseDirectBuf) == 4, "ShwcReleaseDirectBuf size mismatch");
++
+ struct ShwcTouchEvent {
+     uint32_t action;
+     int32_t pointer_id;
+@@ -645,15 +692,51 @@ struct SurfaceControlHolder {
+     }
+ };
+ 
++struct DirectBufHolder {
++    AHardwareBuffer* ahb = nullptr;
++    uint32_t width = 0;
++    uint32_t height = 0;
++
++    ~DirectBufHolder() {
++        if (ahb) {
++            AHardwareBuffer_release(ahb);
++            ahb = nullptr;
++        }
++    }
++};
++
++struct DirectTemplateKey {
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t ahb_format = 0;
++    bool ubwc = false;
++
++    bool operator==(const DirectTemplateKey& o) const {
++        return width == o.width && height == o.height && ahb_format == o.ahb_format &&
++               ubwc == o.ubwc;
++    }
++};
++
++struct DirectTemplateKeyHash {
++    size_t operator()(const DirectTemplateKey& k) const {
++        uint64_t h = (static_cast<uint64_t>(k.width) << 32) ^
++                     (static_cast<uint64_t>(k.height) << 16) ^
++                     (static_cast<uint64_t>(k.ahb_format) << 1) ^ (k.ubwc ? 1ULL : 0ULL);
++        return std::hash<uint64_t>{}(h);
++    }
++};
++
+ class HwcClient;
+ struct BufferReleasePool;
+ 
+ struct BufferReleaseCtx {
+     std::weak_ptr<HwcClient> client;
+     std::shared_ptr<Swapchain> swapchain;
++    std::shared_ptr<DirectBufHolder> direct_buf;
+     std::shared_ptr<BufferReleasePool> pool;
+     uint64_t session_id = 0;
+     uint32_t slot_index = 0;
++    bool is_direct = false;
+     int pool_index = -1;
+ };
+ 
+@@ -667,7 +750,8 @@ struct BufferReleasePool {
+     static BufferReleaseCtx* Acquire(const std::shared_ptr<BufferReleasePool>& pool,
+                                      std::weak_ptr<HwcClient> client,
+                                      const std::shared_ptr<Swapchain>& sc,
+-                                     uint64_t session_id, uint32_t slot_index) {
++                                     const std::shared_ptr<DirectBufHolder>& direct_buf,
++                                     uint64_t session_id, uint32_t slot_index, bool is_direct) {
+         if (pool) {
+             for (size_t i = 0; i < pool->entries.size(); ++i) {
+                 bool expected = false;
+@@ -676,9 +760,11 @@ struct BufferReleasePool {
+                     BufferReleaseCtx& c = pool->entries[i].ctx;
+                     c.client = std::move(client);
+                     c.swapchain = sc;
++                    c.direct_buf = direct_buf;
+                     c.pool = pool;
+                     c.session_id = session_id;
+                     c.slot_index = slot_index;
++                    c.is_direct = is_direct;
+                     c.pool_index = static_cast<int>(i);
+                     return &c;
+                 }
+@@ -687,8 +773,10 @@ struct BufferReleasePool {
+         auto* heap_ctx = new BufferReleaseCtx();
+         heap_ctx->client = std::move(client);
+         heap_ctx->swapchain = sc;
++        heap_ctx->direct_buf = direct_buf;
+         heap_ctx->session_id = session_id;
+         heap_ctx->slot_index = slot_index;
++        heap_ctx->is_direct = is_direct;
+         heap_ctx->pool_index = -1;
+         return heap_ctx;
+     }
+@@ -702,8 +790,10 @@ struct BufferReleasePool {
+             std::shared_ptr<BufferReleasePool> keep_pool = std::move(ctx->pool);
+             ctx->client.reset();
+             ctx->swapchain.reset();
++            ctx->direct_buf.reset();
+             ctx->session_id = 0;
+             ctx->slot_index = 0;
++            ctx->is_direct = false;
+             ctx->pool_index = -1;
+             keep_pool->entries[static_cast<size_t>(idx)].in_use.store(false,
+                                                                       std::memory_order_release);
+@@ -740,6 +830,7 @@ public:
+     ~HwcClient() {
+         Stop();
+         CloseAdpfSession();
++        ClearDirectBuffers();
+         active_swapchain_.reset();
+         {
+             std::lock_guard<std::mutex> lk(perf_sock_mutex_);
+@@ -789,7 +880,11 @@ public:
+         const uint32_t init_mhz = target_refresh_mhz_.load(std::memory_order_acquire);
+         const uint64_t init_period =
+                 init_mhz > 0 ? (1000000000000ULL / init_mhz) : kDefaultPeriodNs;
+-        vsync_shm_->frame_time_ns.store(MonotonicNowNs(), std::memory_order_relaxed);
++        const uint64_t init_now = MonotonicNowNs();
++        last_activity_ns_.store(init_now, std::memory_order_release);
++        last_input_ns_.store(init_now, std::memory_order_release);
++        hw_vsync_period_ns_.store(init_period, std::memory_order_release);
++        vsync_shm_->frame_time_ns.store(init_now, std::memory_order_relaxed);
+         vsync_shm_->period_ns.store(init_period, std::memory_order_relaxed);
+         vsync_shm_->seq.store(0, std::memory_order_relaxed);
+         vsync_shm_->display_visible.store(0, std::memory_order_release);
+@@ -855,7 +950,10 @@ public:
+         uint64_t val = 0;
+         while (read(quit_eventfd_, &val, sizeof(val)) > 0) {
+         }
+-        last_activity_ns_.store(MonotonicNowNs(), std::memory_order_release);
++        const uint64_t start_now = MonotonicNowNs();
++        last_activity_ns_.store(start_now, std::memory_order_release);
++        last_input_ns_.store(start_now, std::memory_order_release);
++        adaptive_low_fps_.store(false, std::memory_order_release);
+         choreo_thread_ = std::thread([self = shared_from_this()]() { self->ChoreographerLoop(); });
+         display_thread_ = std::thread([self = shared_from_this()]() { self->DisplayLoop(); });
+         input_thread_ = std::thread([self = shared_from_this()]() { self->InputMuxLoop(); });
+@@ -919,11 +1017,15 @@ public:
+         }
+         allow_fps_vote_.store(next.allow_fps_vote, std::memory_order_release);
+         target_refresh_mhz_.store(next.refresh_mhz, std::memory_order_release);
++        adaptive_low_fps_.store(false, std::memory_order_release);
++        last_input_ns_.store(MonotonicNowNs(), std::memory_order_release);
++        ext_vsync_resched_.store(false, std::memory_order_release);
+         ext_latch_time_ns_.store(0, std::memory_order_release);
+         ext_pll_frame_counter_.store(0, std::memory_order_release);
+ 
+         if (next.refresh_mhz > 0) {
+             const uint64_t period_ns = 1000000000000ULL / next.refresh_mhz;
++            hw_vsync_period_ns_.store(period_ns, std::memory_order_release);
+             if (vsync_shm_) {
+                 vsync_shm_->period_ns.store(period_ns, std::memory_order_release);
+             }
+@@ -1214,11 +1316,31 @@ public:
+         last_input_ns_.store(now, std::memory_order_release);
+         last_activity_ns_.store(now, std::memory_order_release);
+         const bool was_low = adaptive_low_fps_.exchange(false, std::memory_order_acq_rel);
+-        if (was_low || fps_vote_dropped_.load(std::memory_order_acquire)) {
++        const bool is_internal = allow_fps_vote_.load(std::memory_order_acquire);
++        bool need_wake = wake_looper && !IsVsyncArmed();
++        if (was_low) {
++            const uint64_t peak_period = GetPeakPeriodNs();
++            if (vsync_shm_) {
++                const uint64_t hw_period = hw_vsync_period_ns_.load(std::memory_order_acquire);
++                const uint64_t restore_period =
++                        (is_internal && hw_period >= 4000000ULL && hw_period < kAdaptiveLowPeriodNs)
++                                ? hw_period
++                                : peak_period;
++                vsync_shm_->period_ns.store(restore_period, std::memory_order_release);
++            }
++            if (is_internal) {
++                EnsureFrameRateVote();
++            } else {
++                // External DP stays locked at physical 120Hz; snap software timerfd back to 120Hz
++                // within 1 frame.
++                ext_vsync_resched_.store(true, std::memory_order_release);
++                need_wake = true;
++            }
++        } else if (fps_vote_dropped_.load(std::memory_order_acquire)) {
+             EnsureFrameRateVote();
+         }
+         MaybeNotifySysctrlPerfBurst(now);
+-        if (wake_looper && !IsVsyncArmed()) {
++        if (need_wake) {
+             WakeLooper();
+         }
+     }
+@@ -1226,6 +1348,7 @@ public:
+     void OnActivityWake(bool wake_looper) {
+         const uint64_t now = MonotonicNowNs();
+         last_activity_ns_.store(now, std::memory_order_release);
++        UpdateAdaptiveInputState(now);
+         if (fps_vote_dropped_.load(std::memory_order_acquire)) {
+             EnsureFrameRateVote();
+         }
+@@ -1275,17 +1398,20 @@ public:
+ 
+     bool SendTouchEvent(uint32_t action, int32_t pointer_id, float x_norm, float y_norm,
+                         uint64_t /*time_ns*/) {
+-        // Only refresh activity/wake on DOWN (0), UP (2), CANCEL (3), or FRAME (4),
+-        // avoiding duplicate wakes across multi-pointer MOVE batches.
+-        if (action != 1u) {
++        // Refresh full input activity on DOWN (0), UP (2), CANCEL (3), or FRAME (4),
++        // and keep last_input_ns_ fresh on MOVE (1) so continuous drags stay at 144Hz.
++        const uint64_t now = MonotonicNowNs();
++        if (action != 1u || adaptive_low_fps_.load(std::memory_order_acquire)) {
+             MarkInputActivity(true);
++        } else {
++            last_input_ns_.store(now, std::memory_order_release);
+         }
+         ShwcTouchEvent ev{
+                 .action = action,
+                 .pointer_id = pointer_id,
+                 .x_norm = x_norm,
+                 .y_norm = y_norm,
+-                .time_ns = MonotonicNowNs(),
++                .time_ns = now,
+         };
+         return SendDisplayPacket(kTypeTouchEvent, &ev, sizeof(ev), nullptr, 0);
+     }
+@@ -1335,61 +1461,50 @@ private:
+         return peak;
+     }
+ 
+-    void UpdateAdaptiveCadenceOnPresent(uint64_t now) {
+-        const float peak = GetPeakVoteFps();
+-        if (peak <= kAdaptiveLowFps + 5.0f) {
+-            return;
+-        }
+-        if (prev_present_ns_ > 0 && now > prev_present_ns_) {
+-            const uint64_t dt = now - prev_present_ns_;
+-            if (dt < kHighFpsDtThresholdNs) {
+-                fast_frame_streak_++;
+-                if (fast_frame_streak_ >= 2) {
+-                    adaptive_low_fps_.store(false, std::memory_order_release);
+-                    low_fps_since_ns_ = 0;
+-                    MaybeNotifySysctrlPerfBurst(now);
+-                }
+-            } else {
+-                fast_frame_streak_ = 0;
++    uint64_t GetPeakPeriodNs() const {
++        const uint32_t mhz = target_refresh_mhz_.load(std::memory_order_acquire);
++        return (mhz >= 24000u && mhz <= 240000u) ? (1000000000000ULL / mhz) : kDefaultPeriodNs;
++    }
++
++    uint64_t GetEffectiveExtPeriodNs() const {
++        const uint32_t mhz = target_refresh_mhz_.load(std::memory_order_acquire);
++        const uint64_t peak_period = GetPeakPeriodNs();
++        if (mhz > 65000u && adaptive_low_fps_.load(std::memory_order_acquire)) {
++            // Exact 1:2 integer division on 120Hz DP monitors avoids any pulldown judder while
++            // keeping the physical DP link completely untouched at 120Hz.
++            if (mhz >= 115000u && mhz <= 125000u) {
++                return peak_period * 2ULL;
+             }
++            return kAdaptiveLowPeriodNs;
+         }
+-        prev_present_ns_ = now;
++        return peak_period;
++    }
+ 
+-        if (fps_window_start_ns_ == 0 || now < fps_window_start_ns_) {
+-            fps_window_start_ns_ = now;
+-            fps_window_frames_ = 1;
++    void UpdateAdaptiveInputState(uint64_t now) {
++        const uint32_t peak_mhz = target_refresh_mhz_.load(std::memory_order_acquire);
++        if (peak_mhz <= 65000u) {
++            adaptive_low_fps_.store(false, std::memory_order_release);
+             return;
+         }
+-        fps_window_frames_++;
+-        const uint64_t win_ns = now - fps_window_start_ns_;
+-        if (win_ns < 500000000ULL) {
++        const uint64_t last_in = last_input_ns_.load(std::memory_order_acquire);
++        const bool input_quiet =
++                (last_in == 0) || (now > last_in && (now - last_in) >= kInputHighHzHoldNs);
++        if (!input_quiet) {
+             return;
+         }
+-        const double measured_fps =
+-                (static_cast<double>(fps_window_frames_) * 1000000000.0) /
+-                static_cast<double>(win_ns);
+-        fps_window_start_ns_ = now;
+-        fps_window_frames_ = 0;
+-
+-        const uint64_t last_in = last_input_ns_.load(std::memory_order_acquire);
+-        const bool input_quiet = (now > last_in && (now - last_in) >= kInputHighHzHoldNs);
+-        if (measured_fps > 65.0) {
+-            low_fps_since_ns_ = 0;
+-            if (adaptive_low_fps_.exchange(false, std::memory_order_acq_rel)) {
+-                ALOGI("Adaptive refresh -> %.0fHz (cadence %.1ffps)", peak, measured_fps);
+-            }
+-            MaybeNotifySysctrlPerfBurst(now);
+-        } else if (input_quiet && measured_fps <= 62.5) {
+-            if (low_fps_since_ns_ == 0) {
+-                low_fps_since_ns_ = now;
+-            } else if ((now - low_fps_since_ns_) >= kLowFpsStepDownNs) {
+-                if (!adaptive_low_fps_.exchange(true, std::memory_order_acq_rel)) {
+-                    ALOGI("Adaptive refresh -> %.0fHz (steady %.1ffps, input quiet)",
+-                          kAdaptiveLowFps, measured_fps);
+-                }
++        if (!adaptive_low_fps_.exchange(true, std::memory_order_acq_rel)) {
++            const bool is_internal = allow_fps_vote_.load(std::memory_order_acquire);
++            if (vsync_shm_) {
++                vsync_shm_->period_ns.store(
++                        is_internal ? kAdaptiveLowPeriodNs : GetEffectiveExtPeriodNs(),
++                        std::memory_order_release);
++            }
++            ALOGI("Adaptive refresh -> %.0fHz (input quiet >=1.5s, mode=%s, peak=%.0fHz)",
++                  kAdaptiveLowFps, is_internal ? "internal-sf" : "external-sw-pace",
++                  static_cast<double>(peak_mhz) / 1000.0);
++            if (is_internal && !fps_vote_dropped_.load(std::memory_order_acquire)) {
++                EnsureFrameRateVote();
+             }
+-        } else {
+-            low_fps_since_ns_ = 0;
+         }
+     }
+ 
+@@ -1578,6 +1693,275 @@ private:
+         CloseFdSafe(&release_fence_fd);
+     }
+ 
++    void SendReleaseDirectBuf(uint64_t session_id, uint32_t buf_id, int release_fence_fd) {
++        if (session_id != current_session_id_.load(std::memory_order_acquire)) {
++            CloseFdSafe(&release_fence_fd);
++            return;
++        }
++        if (release_fence_fd >= 0) {
++            struct pollfd pfd {};
++            pfd.fd = release_fence_fd;
++            pfd.events = POLLIN;
++            if (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN)) {
++                CloseFdSafe(&release_fence_fd);
++            }
++        }
++        ShwcReleaseDirectBuf rel{.buf_id = buf_id};
++        int fds[1] = {release_fence_fd};
++        size_t fd_cnt = (release_fence_fd >= 0) ? 1u : 0u;
++        SendDisplayPacket(kTypeReleaseDirectBuf, &rel, sizeof(rel), fd_cnt ? fds : nullptr, fd_cnt);
++        CloseFdSafe(&release_fence_fd);
++    }
++
++    void SendDirectBufAck(uint32_t buf_id, uint32_t status) {
++        ShwcDirectBufAck ack{.buf_id = buf_id, .status = status};
++        SendDisplayPacket(kTypeDirectBufAck, &ack, sizeof(ack), nullptr, 0);
++    }
++
++    void ClearDirectBuffers() {
++        direct_bufs_.clear();
++        for (auto& kv : direct_templates_) {
++            if (kv.second) {
++                AHardwareBuffer_release(kv.second);
++            }
++        }
++        direct_templates_.clear();
++    }
++
++    AHardwareBuffer* GetOrAllocDirectTemplate(const std::shared_ptr<Swapchain>& session_sc,
++                                              uint32_t width, uint32_t height,
++                                              uint32_t ahb_format, bool want_ubwc) {
++        if (session_sc && session_sc->width == width && session_sc->height == height &&
++            session_sc->slots[0].ahb) {
++            const uint32_t sc_fmt = (session_sc->drm_format == kDrmFormatXbgr8888)
++                                            ? AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM
++                                            : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++            const bool sc_ubwc = (session_sc->slots[0].drm_modifier == kDrmModQcomCompressed);
++            if (sc_fmt == ahb_format && sc_ubwc == want_ubwc) {
++                return session_sc->slots[0].ahb;
++            }
++        }
++        DirectTemplateKey key{width, height, ahb_format, want_ubwc};
++        auto it = direct_templates_.find(key);
++        if (it != direct_templates_.end()) {
++            return it->second;
++        }
++        uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
++                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                         AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
++        if (want_ubwc) {
++            usage |= AHARDWAREBUFFER_USAGE_VENDOR_0;
++        }
++        AHardwareBuffer_Desc desc{};
++        desc.width = width;
++        desc.height = height;
++        desc.layers = 1;
++        desc.format = ahb_format;
++        desc.usage = usage;
++        AHardwareBuffer* tmpl = nullptr;
++        if (AHardwareBuffer_allocate(&desc, &tmpl) != 0 || !tmpl) {
++            return nullptr;
++        }
++        direct_templates_[key] = tmpl;
++        return tmpl;
++    }
++
++    static bool CopyDmabufMetadata(int src_fd, int dst_fd, size_t size) {
++        if (src_fd < 0 || dst_fd < 0 || size == 0 || size > 1048576u) {
++            return false;
++        }
++        void* src_map = mmap(nullptr, size, PROT_READ, MAP_SHARED, src_fd, 0);
++        if (src_map == MAP_FAILED) {
++            return false;
++        }
++        void* dst_map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, dst_fd, 0);
++        if (dst_map == MAP_FAILED) {
++            munmap(src_map, size);
++            return false;
++        }
++        struct dma_buf_sync start_r{.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
++        struct dma_buf_sync start_w{.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
++        (void)ioctl(src_fd, DMA_BUF_IOCTL_SYNC, &start_r);
++        (void)ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &start_w);
++        memcpy(dst_map, src_map, size);
++        struct dma_buf_sync end_w{.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE};
++        struct dma_buf_sync end_r{.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
++        (void)ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &end_w);
++        (void)ioctl(src_fd, DMA_BUF_IOCTL_SYNC, &end_r);
++        munmap(dst_map, size);
++        munmap(src_map, size);
++        return true;
++    }
++
++    void HandleRegisterDirectBuf(const std::shared_ptr<Swapchain>& session_sc,
++                                 const ShwcRegisterDirectBuf& reg, int dmabuf_fd) {
++        auto reject = [&](const char* reason) {
++            ALOGW("Direct scanout reject buf_id=%u (%ux%u fmt=0x%x mod=0x%llx stride=%u): %s",
++                  reg.buf_id, reg.width, reg.height, reg.drm_format,
++                  static_cast<unsigned long long>(reg.drm_modifier), reg.stride_bytes, reason);
++            CloseFdSafe(&dmabuf_fd);
++            SendDirectBufAck(reg.buf_id, 0u);
++        };
++
++        char prop_buf[PROP_VALUE_MAX] = {};
++        if (__system_property_get("persist.sheng.hwc.direct_scanout", prop_buf) > 0 &&
++            strcmp(prop_buf, "0") == 0) {
++            reject("disabled by property");
++            return;
++        }
++        if (!session_sc || dmabuf_fd < 0 || reg.buf_id == 0 || reg.offset_bytes != 0 ||
++            reg.width != session_sc->width || reg.height != session_sc->height) {
++            reject("invalid params or size mismatch");
++            return;
++        }
++        if (direct_bufs_.size() >= kMaxDirectBufs && direct_bufs_.find(reg.buf_id) == direct_bufs_.end()) {
++            reject("direct buffer table full");
++            return;
++        }
++
++        uint32_t ahb_format = 0;
++        bool want_ubwc = false;
++        if (reg.drm_modifier == kDrmModQcomCompressed) {
++            want_ubwc = true;
++            if (reg.drm_format == kDrmFormatXbgr8888) {
++                ahb_format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM;
++            } else if (reg.drm_format == kDrmFormatAbgr8888) {
++                ahb_format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++            } else {
++                reject("format unsupported for QTI UBWC");
++                return;
++            }
++        } else if (reg.drm_modifier == kDrmModLinear) {
++            want_ubwc = false;
++            if (reg.drm_format == kDrmFormatXbgr8888) {
++                ahb_format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM;
++            } else if (reg.drm_format == kDrmFormatAbgr8888) {
++                ahb_format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++            } else if (reg.drm_format == kDrmFormatXrgb8888 || reg.drm_format == kDrmFormatArgb8888) {
++                ahb_format = AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM;
++            } else {
++                reject("format unsupported for linear scanout");
++                return;
++            }
++        } else {
++            reject("unsupported drm modifier");
++            return;
++        }
++
++        AHardwareBuffer* tmpl_ahb =
++                GetOrAllocDirectTemplate(session_sc, reg.width, reg.height, ahb_format, want_ubwc);
++        if (!tmpl_ahb) {
++            reject("template AHardwareBuffer allocation failed");
++            return;
++        }
++
++        AHardwareBuffer_Desc tmpl_desc{};
++        AHardwareBuffer_describe(tmpl_ahb, &tmpl_desc);
++        tmpl_desc.rfu0 = 0;
++        tmpl_desc.rfu1 = 0;
++        const native_handle_t* tmpl_nh = AHardwareBuffer_getNativeHandle(tmpl_ahb);
++        if (!tmpl_nh || tmpl_nh->numFds != 2 || tmpl_nh->numInts < 24 ||
++            tmpl_nh->data[2] != kQtiPrivateHandleMagic) {
++            reject("non-QTI template native handle");
++            return;
++        }
++        const bool tmpl_ubwc =
++                ((static_cast<uint32_t>(tmpl_nh->data[3]) & kQtiPrivFlagsUbwcAligned) != 0);
++        if (tmpl_ubwc != want_ubwc) {
++            reject("template UBWC flag mismatch");
++            return;
++        }
++        if (tmpl_desc.stride * 4u != reg.stride_bytes) {
++            reject("stride mismatch with QTI template");
++            return;
++        }
++
++        const off_t client_size = lseek(dmabuf_fd, 0, SEEK_END);
++        const off_t tmpl_size = lseek(tmpl_nh->data[0], 0, SEEK_END);
++        if (client_size <= 0 || tmpl_size <= 0 || client_size != tmpl_size) {
++            reject("dmabuf size mismatch with QTI template");
++            return;
++        }
++        if (tmpl_nh->data[6] != static_cast<int>(reg.width) ||
++            tmpl_nh->data[7] != static_cast<int>(reg.height) ||
++            static_cast<uint32_t>(tmpl_nh->data[15]) != static_cast<uint32_t>(tmpl_size)) {
++            reject("QTI private_handle_t layout invariant failed");
++            return;
++        }
++
++        // Allocate a tiny 1x1 AHB solely for a clean QTI-owned metadata dmabuf, then clone the
++        // template's MetaData_t (graphics_metadata/crop) into it.
++        AHardwareBuffer_Desc meta_desc{};
++        meta_desc.width = 1;
++        meta_desc.height = 1;
++        meta_desc.layers = 1;
++        meta_desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++        meta_desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                          AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
++        AHardwareBuffer* meta_ahb = nullptr;
++        if (AHardwareBuffer_allocate(&meta_desc, &meta_ahb) != 0 || !meta_ahb) {
++            reject("metadata helper AHB allocation failed");
++            return;
++        }
++        const native_handle_t* meta_nh = AHardwareBuffer_getNativeHandle(meta_ahb);
++        const off_t tmpl_meta_sz = lseek(tmpl_nh->data[1], 0, SEEK_END);
++        const off_t fresh_meta_sz =
++                (meta_nh && meta_nh->numFds >= 2) ? lseek(meta_nh->data[1], 0, SEEK_END) : -1;
++        if (!meta_nh || meta_nh->numFds != 2 || tmpl_meta_sz <= 0 ||
++            fresh_meta_sz != tmpl_meta_sz ||
++            !CopyDmabufMetadata(tmpl_nh->data[1], meta_nh->data[1],
++                                static_cast<size_t>(tmpl_meta_sz))) {
++            AHardwareBuffer_release(meta_ahb);
++            reject("metadata dmabuf copy failed");
++            return;
++        }
++
++        const size_t nh_bytes =
++                sizeof(native_handle_t) +
++                static_cast<size_t>(tmpl_nh->numFds + tmpl_nh->numInts) * sizeof(int);
++        std::vector<uint8_t> raw_clone(nh_bytes);
++        memcpy(raw_clone.data(), tmpl_nh, nh_bytes);
++        auto* clone_nh = reinterpret_cast<native_handle_t*>(raw_clone.data());
++        clone_nh->data[0] = dmabuf_fd;
++        clone_nh->data[1] = meta_nh->data[1];
++        const uint64_t unique_id =
++                0x5348574300000000ULL |
++                next_direct_handle_id_.fetch_add(1, std::memory_order_relaxed);
++        memcpy(&clone_nh->data[11], &unique_id, sizeof(unique_id));
++        clone_nh->data[16] = 0;  // offset
++        clone_nh->data[17] = 0;  // offset_metadata
++        memset(&clone_nh->data[18], 0, 6 * sizeof(int));  // base, base_metadata, gpuaddr
++
++        AHardwareBuffer* imported_ahb = nullptr;
++        const int rc = AHardwareBuffer_createFromHandle(
++                &tmpl_desc, clone_nh, AHARDWAREBUFFER_CREATE_FROM_HANDLE_METHOD_CLONE,
++                &imported_ahb);
++        AHardwareBuffer_release(meta_ahb);
++        CloseFdSafe(&dmabuf_fd);
++
++        if (rc != 0 || !imported_ahb) {
++            ALOGW("Direct scanout AHardwareBuffer_createFromHandle failed rc=%d buf_id=%u", rc,
++                  reg.buf_id);
++            SendDirectBufAck(reg.buf_id, 0u);
++            return;
++        }
++
++        auto holder = std::make_shared<DirectBufHolder>();
++        holder->ahb = imported_ahb;
++        holder->width = reg.width;
++        holder->height = reg.height;
++        direct_bufs_[reg.buf_id] = std::move(holder);
++        ALOGI("Direct scanout registered buf_id=%u (%ux%u fmt=0x%x mod=0x%llx stride=%u size=%lld)",
++              reg.buf_id, reg.width, reg.height, reg.drm_format,
++              static_cast<unsigned long long>(reg.drm_modifier), reg.stride_bytes,
++              static_cast<long long>(client_size));
++        SendDirectBufAck(reg.buf_id, 1u);
++    }
++
++    void HandleUnregisterDirectBuf(uint32_t buf_id) {
++        direct_bufs_.erase(buf_id);
++    }
++
+     static void OnBufferRelease(void* context, int release_fence_fd) {
+         auto* ctx = static_cast<BufferReleaseCtx*>(context);
+         if (!ctx) {
+@@ -1587,9 +1971,14 @@ private:
+         auto client = ctx->client.lock();
+         const uint64_t session_id = ctx->session_id;
+         const uint32_t slot_index = ctx->slot_index;
++        const bool is_direct = ctx->is_direct;
+         BufferReleasePool::Release(ctx);
+         if (client) {
+-            client->SendReleaseSlot(session_id, slot_index, release_fence_fd);
++            if (is_direct) {
++                client->SendReleaseDirectBuf(session_id, slot_index, release_fence_fd);
++            } else {
++                client->SendReleaseSlot(session_id, slot_index, release_fence_fd);
++            }
+             release_fence_fd = -1;
+         }
+         CloseFdSafe(&release_fence_fd);
+@@ -1615,22 +2004,19 @@ private:
+         }
+     }
+ 
+-    void HandlePresentFrame(uint64_t session_id, uint64_t config_gen,
+-                            const std::shared_ptr<Swapchain>& session_sc,
+-                            const ShwcPresentFrame& pkt, int render_fence_fd) {
+-        if (!session_sc || pkt.slot_index >= kSlotCount ||
+-            !session_sc->slots[pkt.slot_index].ahb) {
+-            ALOGE("Invalid slot_index %u in TYPE_PRESENT_FRAME", pkt.slot_index);
+-            CloseFdSafe(&render_fence_fd);
+-            return;
+-        }
+-
++    void SubmitBufferToSurfaceControl(uint64_t session_id, uint64_t config_gen,
++                                      const std::shared_ptr<Swapchain>& session_sc,
++                                      const std::shared_ptr<DirectBufHolder>& direct_buf,
++                                      AHardwareBuffer* ahb, uint32_t id_or_slot, bool is_direct,
++                                      int32_t dmg_x, int32_t dmg_y, int32_t dmg_w, int32_t dmg_h,
++                                      int render_fence_fd) {
+         const uint64_t now = MonotonicNowNs();
+         OnActivityWake(false);
+-        UpdateAdaptiveCadenceOnPresent(now);
++        UpdateAdaptiveInputState(now);
+ 
+-        const int32_t src_w = static_cast<int32_t>(session_sc->width);
+-        const int32_t src_h = static_cast<int32_t>(session_sc->height);
++        const int32_t src_w = static_cast<int32_t>(is_direct ? direct_buf->width : session_sc->width);
++        const int32_t src_h =
++                static_cast<int32_t>(is_direct ? direct_buf->height : session_sc->height);
+ 
+         std::shared_ptr<SurfaceControlHolder> holder;
+         int32_t dst_w = src_w;
+@@ -1668,7 +2054,11 @@ private:
+ 
+         if (!holder) {
+             CloseFdSafe(&render_fence_fd);
+-            SendReleaseSlot(session_id, pkt.slot_index, -1);
++            if (is_direct) {
++                SendReleaseDirectBuf(session_id, id_or_slot, -1);
++            } else {
++                SendReleaseSlot(session_id, id_or_slot, -1);
++            }
+             return;
+         }
+ 
+@@ -1687,19 +2077,17 @@ private:
+                                             ANATIVEWINDOW_TRANSFORM_IDENTITY);
+         }
+ 
+-        auto* rel_ctx = BufferReleasePool::Acquire(
+-                release_pool_, weak_from_this(), session_sc, session_id, pkt.slot_index);
+-        ASurfaceTransaction_setBufferWithRelease(tx, holder->sc,
+-                                                 session_sc->slots[pkt.slot_index].ahb,
+-                                                 render_fence_fd, rel_ctx,
++        auto* rel_ctx = BufferReleasePool::Acquire(release_pool_, weak_from_this(), session_sc,
++                                                   direct_buf, session_id, id_or_slot, is_direct);
++        ASurfaceTransaction_setBufferWithRelease(tx, holder->sc, ahb, render_fence_fd, rel_ctx,
+                                                  &HwcClient::OnBufferRelease);
+         // ASurfaceTransaction_setBufferWithRelease takes ownership of render_fence_fd.
+ 
+-        if (pkt.dmg_w > 0 && pkt.dmg_h > 0) {
+-            int32_t l = std::max<int32_t>(0, pkt.dmg_x);
+-            int32_t t = std::max<int32_t>(0, pkt.dmg_y);
+-            int32_t r = std::min<int32_t>(src_w, pkt.dmg_x + pkt.dmg_w);
+-            int32_t b = std::min<int32_t>(src_h, pkt.dmg_y + pkt.dmg_h);
++        if (dmg_w > 0 && dmg_h > 0) {
++            int32_t l = std::max<int32_t>(0, dmg_x);
++            int32_t t = std::max<int32_t>(0, dmg_y);
++            int32_t r = std::min<int32_t>(src_w, dmg_x + dmg_w);
++            int32_t b = std::min<int32_t>(src_h, dmg_y + dmg_h);
+             if (r > l && b > t) {
+                 ARect dmg{l, t, r, b};
+                 ASurfaceTransaction_setDamageRegion(tx, holder->sc, &dmg, 1);
+@@ -1737,6 +2125,36 @@ private:
+         }
+     }
+ 
++    void HandlePresentFrame(uint64_t session_id, uint64_t config_gen,
++                            const std::shared_ptr<Swapchain>& session_sc,
++                            const ShwcPresentFrame& pkt, int render_fence_fd) {
++        if (!session_sc || pkt.slot_index >= kSlotCount ||
++            !session_sc->slots[pkt.slot_index].ahb) {
++            ALOGE("Invalid slot_index %u in TYPE_PRESENT_FRAME", pkt.slot_index);
++            CloseFdSafe(&render_fence_fd);
++            return;
++        }
++        SubmitBufferToSurfaceControl(session_id, config_gen, session_sc, nullptr,
++                                     session_sc->slots[pkt.slot_index].ahb, pkt.slot_index,
++                                     false, pkt.dmg_x, pkt.dmg_y, pkt.dmg_w, pkt.dmg_h,
++                                     render_fence_fd);
++    }
++
++    void HandlePresentDirectBuf(uint64_t session_id, uint64_t config_gen,
++                                const std::shared_ptr<Swapchain>& session_sc,
++                                const ShwcPresentDirectBuf& pkt, int render_fence_fd) {
++        auto it = direct_bufs_.find(pkt.buf_id);
++        if (it == direct_bufs_.end() || !it->second || !it->second->ahb) {
++            ALOGW("Unknown direct buf_id=%u in TYPE_PRESENT_DIRECT_BUF", pkt.buf_id);
++            CloseFdSafe(&render_fence_fd);
++            SendReleaseDirectBuf(session_id, pkt.buf_id, -1);
++            return;
++        }
++        SubmitBufferToSurfaceControl(session_id, config_gen, session_sc, it->second,
++                                     it->second->ahb, pkt.buf_id, true, pkt.dmg_x, pkt.dmg_y,
++                                     pkt.dmg_w, pkt.dmg_h, render_fence_fd);
++    }
++
+     void DropFrameRateVoteIfIdle() {
+         const uint64_t now = MonotonicNowNs();
+         const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
+@@ -1893,8 +2311,7 @@ private:
+             }
+             std::shared_ptr<Swapchain> session_sc = active_swapchain_;
+             if (vsync_shm_ && !cfg.allow_fps_vote && cfg.refresh_mhz > 0) {
+-                vsync_shm_->period_ns.store(1000000000000ULL / cfg.refresh_mhz,
+-                                            std::memory_order_release);
++                vsync_shm_->period_ns.store(GetEffectiveExtPeriodNs(), std::memory_order_release);
+             }
+ 
+             int fd = ConnectUnixSocket(display_sock_path_);
+@@ -1975,6 +2392,33 @@ private:
+                         }
+                         rx.ConsumeBytes(total);
+                         HandlePresentFrame(sid, gen, session_sc, pkt, fence_fd);
++                    } else if (hdr.type == kTypePresentDirectBuf &&
++                               hdr.payload_len == sizeof(ShwcPresentDirectBuf)) {
++                        ShwcPresentDirectBuf pkt{};
++                        memcpy(&pkt, payload, sizeof(pkt));
++                        int fence_fd = (hdr.fd_count > 0) ? rx.PopFd() : -1;
++                        if (hdr.fd_count > 1) {
++                            rx.DiscardFds(hdr.fd_count - 1);
++                        }
++                        rx.ConsumeBytes(total);
++                        HandlePresentDirectBuf(sid, gen, session_sc, pkt, fence_fd);
++                    } else if (hdr.type == kTypeRegisterDirectBuf &&
++                               hdr.payload_len == sizeof(ShwcRegisterDirectBuf)) {
++                        ShwcRegisterDirectBuf reg{};
++                        memcpy(&reg, payload, sizeof(reg));
++                        int dmabuf_fd = (hdr.fd_count > 0) ? rx.PopFd() : -1;
++                        if (hdr.fd_count > 1) {
++                            rx.DiscardFds(hdr.fd_count - 1);
++                        }
++                        rx.ConsumeBytes(total);
++                        HandleRegisterDirectBuf(session_sc, reg, dmabuf_fd);
++                    } else if (hdr.type == kTypeUnregisterDirectBuf &&
++                               hdr.payload_len == sizeof(ShwcUnregisterDirectBuf)) {
++                        ShwcUnregisterDirectBuf unreg{};
++                        memcpy(&unreg, payload, sizeof(unreg));
++                        rx.DiscardFds(hdr.fd_count);
++                        rx.ConsumeBytes(total);
++                        HandleUnregisterDirectBuf(unreg.buf_id);
+                     } else if (hdr.type == kTypeClipboardNotify) {
+                         rx.DiscardFds(hdr.fd_count);
+                         std::vector<uint8_t> clip(payload, payload + hdr.payload_len);
+@@ -1993,6 +2437,7 @@ private:
+                 }
+             }
+             rx.Clear();
++            ClearDirectBuffers();
+ 
+             display_connected_.store(false, std::memory_order_release);
+             {
+@@ -2138,8 +2583,13 @@ private:
+         auto* self = static_cast<HwcClient*>(data);
+         if (self && self->vsync_shm_ && vsync_period_ns > 0 &&
+             self->allow_fps_vote_.load(std::memory_order_acquire)) {
+-            self->vsync_shm_->period_ns.store(static_cast<uint64_t>(vsync_period_ns),
+-                                              std::memory_order_release);
++            const uint64_t hw_period = static_cast<uint64_t>(vsync_period_ns);
++            self->hw_vsync_period_ns_.store(hw_period, std::memory_order_release);
++            const uint64_t eff_period =
++                    self->adaptive_low_fps_.load(std::memory_order_acquire)
++                            ? std::max<uint64_t>(hw_period, kAdaptiveLowPeriodNs)
++                            : hw_period;
++            self->vsync_shm_->period_ns.store(eff_period, std::memory_order_release);
+         }
+     }
+ 
+@@ -2178,7 +2628,25 @@ private:
+         const bool vis =
+                 (vsync_shm_ && vsync_shm_->display_visible.load(std::memory_order_acquire) != 0);
+         if (vis) {
+-            EmitVsyncTick(ts);
++            UpdateAdaptiveInputState(now);
++            const bool low_fps = adaptive_low_fps_.load(std::memory_order_acquire);
++            bool emit = true;
++            if (low_fps) {
++                if (vsync_shm_) {
++                    const uint64_t cur_p = vsync_shm_->period_ns.load(std::memory_order_acquire);
++                    if (cur_p < kAdaptiveLowPeriodNs) {
++                        vsync_shm_->period_ns.store(kAdaptiveLowPeriodNs,
++                                                    std::memory_order_release);
++                    }
++                }
++                const uint64_t last_v = last_vsync_ns_.load(std::memory_order_acquire);
++                if (last_v > 0 && ts > last_v && (ts - last_v) < kAdaptiveLowGateMinNs) {
++                    emit = false;
++                }
++            }
++            if (emit) {
++                EmitVsyncTick(ts);
++            }
+         }
+ 
+         const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
+@@ -2212,35 +2680,32 @@ private:
+         timerfd_settime(ext_vsync_timerfd_, TFD_TIMER_ABSTIME, &its, nullptr);
+     }
+ 
+-    uint64_t GetTargetPeriodNs() const {
+-        const uint32_t mhz = target_refresh_mhz_.load(std::memory_order_acquire);
+-        return (mhz >= 24000u && mhz <= 240000u) ? (1000000000000ULL / mhz) : kDefaultPeriodNs;
+-    }
+-
+-    uint64_t ComputeNextExtVsyncNs(uint64_t now, uint64_t period_ns) {
++    uint64_t ComputeNextExtVsyncNs(uint64_t now, uint64_t paced_period_ns, uint64_t hw_period_ns) {
+         uint64_t next = next_ext_vsync_ns_;
+-        if (next == 0 || next + period_ns * 2ULL < now) {
+-            next = now + period_ns;
++        if (next == 0 || next + paced_period_ns * 2ULL < now) {
++            next = now + paced_period_ns;
+         } else {
+             while (next <= now + 500000ULL) {
+-                next += period_ns;
++                next += paced_period_ns;
+             }
+         }
+-        // Gentle PLL phase-lock to SurfaceFlinger's real external-display latch time:
+-        // wake KWin ~45% of a frame period before SF latch so KWin+GPU finish right on time.
++        // Gentle PLL phase-lock to SurfaceFlinger's real external-display physical VSync latch:
++        // align modulo hw_period_ns so 60Hz ticks stay locked 1:2 to 120Hz DP with zero drift
++        // or pulldown judder, waking KWin ~45% of a physical frame period before SF latch.
+         const uint64_t latch_ns = ext_latch_time_ns_.load(std::memory_order_acquire);
++        const uint64_t lock_period = (hw_period_ns >= 4000000ULL) ? hw_period_ns : paced_period_ns;
+         if (latch_ns > 0 && now > latch_ns && (now - latch_ns) < 2000000000ULL) {
+-            const uint64_t lead_ns = (period_ns * 45ULL) / 100ULL;
++            const uint64_t lead_ns = (lock_period * 45ULL) / 100ULL;
+             const uint64_t phase_origin = (latch_ns > lead_ns) ? (latch_ns - lead_ns) : latch_ns;
+             if (next > phase_origin) {
+-                int64_t diff = static_cast<int64_t>((next - phase_origin) % period_ns);
+-                if (diff > static_cast<int64_t>(period_ns / 2ULL)) {
+-                    diff -= static_cast<int64_t>(period_ns);
++                int64_t diff = static_cast<int64_t>((next - phase_origin) % lock_period);
++                if (diff > static_cast<int64_t>(lock_period / 2ULL)) {
++                    diff -= static_cast<int64_t>(lock_period);
+                 }
+                 const int64_t adjust = std::clamp<int64_t>(-diff / 6, -250000LL, 250000LL);
+                 next = static_cast<uint64_t>(static_cast<int64_t>(next) + adjust);
+                 if (next <= now + 500000ULL) {
+-                    next += period_ns;
++                    next += paced_period_ns;
+                 }
+             }
+         }
+@@ -2270,12 +2735,14 @@ private:
+             DisarmExtVsyncTimer();
+             return;
+         }
+-        const uint64_t period_ns = GetTargetPeriodNs();
++        UpdateAdaptiveInputState(now);
++        const uint64_t hw_period = GetPeakPeriodNs();
++        const uint64_t paced_period = GetEffectiveExtPeriodNs();
+         if (vsync_shm_) {
+-            vsync_shm_->period_ns.store(period_ns, std::memory_order_release);
++            vsync_shm_->period_ns.store(paced_period, std::memory_order_release);
+         }
+         EmitVsyncTick(now);
+-        next_ext_vsync_ns_ = ComputeNextExtVsyncNs(now, period_ns);
++        next_ext_vsync_ns_ = ComputeNextExtVsyncNs(now, paced_period, hw_period);
+         ArmExtVsyncTimerAbs(next_ext_vsync_ns_);
+     }
+ 
+@@ -2324,13 +2791,30 @@ private:
+                                                          &HwcClient::OnChoreographerVsync, this);
+                     }
+                 } else {
++                    const uint64_t hw_period = GetPeakPeriodNs();
+                     if (!ext_timer_armed_.exchange(true)) {
+-                        const uint64_t period_ns = GetTargetPeriodNs();
++                        ext_vsync_resched_.store(false, std::memory_order_release);
++                        UpdateAdaptiveInputState(now);
++                        const uint64_t paced_period = GetEffectiveExtPeriodNs();
+                         if (vsync_shm_) {
+-                            vsync_shm_->period_ns.store(period_ns, std::memory_order_release);
++                            vsync_shm_->period_ns.store(paced_period, std::memory_order_release);
+                         }
+-                        next_ext_vsync_ns_ = ComputeNextExtVsyncNs(now, period_ns);
++                        next_ext_vsync_ns_ = ComputeNextExtVsyncNs(now, paced_period, hw_period);
+                         ArmExtVsyncTimerAbs(next_ext_vsync_ns_);
++                    } else if (ext_vsync_resched_.exchange(false, std::memory_order_acq_rel) &&
++                               !adaptive_low_fps_.load(std::memory_order_acquire)) {
++                        // Input woke external DP from 60Hz software pacing -> pull deadline in so
++                        // 120Hz resumes within 1 frame without touching physical DP link mode.
++                        if (next_ext_vsync_ns_ > now + hw_period + 500000ULL) {
++                            uint64_t snapped = (next_ext_vsync_ns_ > hw_period)
++                                                       ? (next_ext_vsync_ns_ - hw_period)
++                                                       : (now + 500000ULL);
++                            if (snapped <= now + 500000ULL) {
++                                snapped = now + 500000ULL;
++                            }
++                            next_ext_vsync_ns_ = snapped;
++                            ArmExtVsyncTimerAbs(next_ext_vsync_ns_);
++                        }
+                     }
+                 }
+             } else if (ext_timer_armed_.load(std::memory_order_acquire)) {
+@@ -2406,13 +2890,14 @@ private:
+     std::atomic<bool> immediate_reconnect_{false};
+     std::atomic<bool> allow_fps_vote_{true};
+     std::atomic<uint32_t> target_refresh_mhz_{kDefaultRefreshMhz};
++    std::atomic<uint64_t> hw_vsync_period_ns_{kDefaultPeriodNs};
+     std::atomic<bool> adaptive_low_fps_{false};
++    std::atomic<bool> ext_vsync_resched_{false};
+     std::atomic<uint64_t> last_input_ns_{0};
+-    uint64_t prev_present_ns_ = 0;
+-    uint32_t fast_frame_streak_ = 0;
+-    uint64_t fps_window_start_ns_ = 0;
+-    uint32_t fps_window_frames_ = 0;
+-    uint64_t low_fps_since_ns_ = 0;
++    std::atomic<uint64_t> next_direct_handle_id_{1};
++    std::unordered_map<uint32_t, std::shared_ptr<DirectBufHolder>> direct_bufs_;
++    std::unordered_map<DirectTemplateKey, AHardwareBuffer*, DirectTemplateKeyHash>
++            direct_templates_;
+     std::shared_ptr<BufferReleasePool> release_pool_;
+     std::shared_ptr<Swapchain> active_swapchain_;
+ 

@@ -1,0 +1,85 @@
+From 30997b8c30df5b95b1fa62ceb76cc8655fbed1bf Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:24:23 +0800
+Subject: [PATCH 3/5] sm8550-common: tune SurfaceFlinger, swappiness, and
+ thermal default
+
+- Enable SurfaceFlinger client composition cache, HWC composition strategy
+  prediction, 144Hz frame rate multiple threshold, and tuned early SF/app
+  phase durations in vendor.prop.
+- Lower vm.swappiness to 35 in init.kernel.post_boot.sh and remove forced
+  sconfig 19 (mgame) thermal profile from init.sm8550.rc.
+---
+ configs/properties/vendor.prop | 24 +++++++++++-------------
+ init/init.kernel.post_boot.sh  |  2 +-
+ init/init.sm8550.rc            |  4 ++--
+ 3 files changed, 14 insertions(+), 16 deletions(-)
+
+diff --git a/configs/properties/vendor.prop b/configs/properties/vendor.prop
+index b229f50..169a494 100644
+--- a/configs/properties/vendor.prop
++++ b/configs/properties/vendor.prop
+@@ -138,23 +138,21 @@ persist.sys.fuse.passthrough.enable=true
+ vendor.gatekeeper.disable_spu=true
+ 
+ # Graphics
+-debug.egl.hw=0
+-debug.sf.disable_client_composition_cache=1
+-debug.sf.early.app.duration=13666666
+-debug.sf.early.sf.duration=10500000
+-debug.sf.earlyGl.app.duration=13666666
+-debug.sf.earlyGl.sf.duration=10500000
++debug.sf.disable_client_composition_cache=0
++debug.sf.early.app.duration=6500000
++debug.sf.early.sf.duration=5500000
++debug.sf.earlyGl.app.duration=6500000
++debug.sf.earlyGl.sf.duration=5500000
+ debug.sf.enable_advanced_sf_phase_offset=1
+-debug.sf.enable_gl_backpressure=0
++debug.sf.enable_gl_backpressure=1
+ debug.sf.enable_hwc_vds=0
+-debug.sf.frame_rate_multiple_threshold=120
+-debug.sf.hw=0
++debug.sf.frame_rate_multiple_threshold=144
+ debug.sf.latch_unsignaled=1
+-debug.sf.late.app.duration=13666666
+-debug.sf.late.sf.duration=10500000
+-debug.sf.predict_hwc_composition_strategy=0
++debug.sf.late.app.duration=6500000
++debug.sf.late.sf.duration=5500000
++debug.sf.predict_hwc_composition_strategy=1
+ debug.sf.treat_170m_as_sRGB=1
+-debug.sf.use_phase_offsets_as_durations=0
++debug.sf.use_phase_offsets_as_durations=1
+ graphics.gpu.profiler.support=true
+ persist.sys.sf.color_mode=1
+ persist.sys.sf.color_saturation=1.0
+diff --git a/init/init.kernel.post_boot.sh b/init/init.kernel.post_boot.sh
+index 760a0d4..f34d3d7 100644
+--- a/init/init.kernel.post_boot.sh
++++ b/init/init.kernel.post_boot.sh
+@@ -128,7 +128,7 @@ function configure_memory_parameters() {
+ 
+ 	configure_zram_parameters
+ 	configure_read_ahead_kb_values
+-	echo 100 > /proc/sys/vm/swappiness
++	echo 35 > /proc/sys/vm/swappiness
+ 
+ 	# Disable periodic kcompactd wakeups. We do not use THP, so having many
+ 	# huge pages is not as necessary.
+diff --git a/init/init.sm8550.rc b/init/init.sm8550.rc
+index 4b63fec..f919c33 100644
+--- a/init/init.sm8550.rc
++++ b/init/init.sm8550.rc
+@@ -225,8 +225,8 @@ on property:sys.boot_completed=1
+     wait /sys/class/thermal/thermal_message/boot_complete
+     write /sys/class/thermal/thermal_message/boot_complete 2
+ 
+-    # Set thermal mode to mgame
+-    write /sys/devices/virtual/thermal/thermal_message/sconfig 19
++    # Use balanced thermal mode by default (avoid mgame thermal mode 19 on idle/battery)
++    write /sys/devices/virtual/thermal/thermal_message/sconfig 0
+ 
+ on property:sys.boot_completed=1 && property:ro.build.type=user && property:ro.debuggable="1"
+    chmod 0755 /sys/kernel/tracing

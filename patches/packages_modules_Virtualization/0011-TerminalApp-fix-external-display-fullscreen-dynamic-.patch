@@ -1,0 +1,2782 @@
+From 0a4b6ca8a33edb343a6d392ca2b48f5461de9123 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:43:02 +0800
+Subject: [PATCH 11/17] TerminalApp: fix external-display fullscreen, dynamic
+ HWC swapchain, and input routing
+
+- Escape Android 16 Desktop Mode freeform on external displays via
+  ActivityOptions launchDisplayId + WINDOWING_MODE_FULLSCREEN in MainActivity
+  and Activity.requestFullscreenMode(ENTER/EXIT) in DisplayActivity, with
+  dynamic WindowInsets handling, captionBar hiding, and removal of XML
+  fitsSystemWindows and vertical packed chain collapse; preserve activity
+  across display moves via fontScale|density|touchscreen|colorMode.
+- Replace hardcoded 3048x2032@144Hz swapchain in linux_hwc_jni.cpp and
+  LocalLinuxHwcClient with ref-counted dynamic Swapchain reallocation,
+  0ms-backoff display.sock reconnect carrying active WxH/refresh/scale_x1000
+  (2.0x internal, 1.0/1.25/1.5x external), debounced resize (skipping PiP
+  and <320x200), and internal-only VRR frame-rate voting.
+- Synchronize Android cursor hiding, pointer capture, and input suppression
+  with actual native input.sock grab state (nativeIsInputGrabActive +
+  onNativeInputGrabChanged), release grab while toolbar/start/restart is
+  active, deduplicate unlocked mouse buttons with preceding ABS motion,
+  fix captured touchpad deltas and pressed-key tracking/releaseAllKeys,
+  and block Gboard floating IME interception for hardware keyboards.
+- Guard TerminalTabFragment handler callbacks against null/detached view
+  NPEs on external display disconnect.
+
+Change-Id: I04fbf452082e3696aca44633537b8439d05d8f4b
+---
+ android/TerminalApp/AndroidManifest.xml       |   2 +-
+ .../terminal/DisplayActivity.kt               | 411 +++++++++++--
+ .../terminal/DisplaySurfaceView.kt            |  42 +-
+ .../terminal/LocalLinuxHwcClient.kt           | 542 ++++++++++++++++--
+ .../virtualization/terminal/MainActivity.kt   |  25 +-
+ .../terminal/TerminalTabFragment.kt           |  37 +-
+ android/TerminalApp/jni/linux_hwc_jni.cpp     | 510 ++++++++++++----
+ .../res/layout/activity_display.xml           |   2 -
+ 8 files changed, 1364 insertions(+), 207 deletions(-)
+
+diff --git a/android/TerminalApp/AndroidManifest.xml b/android/TerminalApp/AndroidManifest.xml
+index e5d041c..6b16153 100644
+--- a/android/TerminalApp/AndroidManifest.xml
++++ b/android/TerminalApp/AndroidManifest.xml
+@@ -59,7 +59,7 @@
+             android:resizeableActivity="true"
+             android:theme="@style/FullscreenTheme"
+             android:supportsPictureInPicture="true"
+-            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|uiMode|screenLayout|smallestScreenSize" />
++            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|uiMode|screenLayout|smallestScreenSize|fontScale|density|touchscreen|colorMode" />
+         <activity android:name=".SettingsActivity"
+             android:label="@string/action_settings" />
+         <activity android:name=".SettingsDiskResizeActivity"
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+index c31f3a7..ca75c17 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+@@ -17,6 +17,7 @@ package com.android.virtualization.terminal
+ 
+ import android.app.AlertDialog
+ import android.app.PictureInPictureParams
++import android.app.WindowConfiguration
+ import android.content.BroadcastReceiver
+ import android.content.ClipData
+ import android.content.ClipboardManager
+@@ -26,10 +27,12 @@ import android.content.IntentFilter
+ import android.content.pm.ActivityInfo
+ import android.content.res.Configuration
+ import android.graphics.Rect
++import android.hardware.display.DisplayManager
+ import android.os.Bundle
+ import android.os.FileObserver
+ import android.os.Handler
+ import android.os.Looper
++import android.os.OutcomeReceiver
+ import android.os.SystemClock
+ import android.system.virtualmachine.VirtualMachine
+ import android.system.virtualmachine.VirtualMachineManager
+@@ -65,6 +68,7 @@ import java.util.concurrent.Executors
+ import kotlin.math.abs
+ 
+ class DisplayActivity : BaseActivity() {
++    private lateinit var displayRootLayout: ConstraintLayout
+     private lateinit var mainView: DisplaySurfaceView
+     private lateinit var cursorView: SurfaceView
+     private lateinit var pipButton: Button
+@@ -116,7 +120,11 @@ class DisplayActivity : BaseActivity() {
+     private var isToolbarVisible = false
+     private var isFullscreenMode = true
+     private var isActivityResumed = false
++    private var isTopResumed = false
+     private var windowHasFocus = false
++    private var enteredWindowFullscreenViaApi = false
++    private var fullscreenRequestPending = false
++    private var fullscreenRetryCount = 0
+     private var suppressPipOnUserLeave = false
+     private var switchingToAndroid = false
+     private var lastAppliedWmTitle: String? = null
+@@ -129,6 +137,24 @@ class DisplayActivity : BaseActivity() {
+         switchingToAndroid = false
+         updateDisplayRefreshRateLock()
+     }
++    private val retryFullscreenRunnable = Runnable { ensureWindowFullscreenMode() }
++
++    private var displayManager: DisplayManager? = null
++    private val displayListener =
++        object : DisplayManager.DisplayListener {
++            override fun onDisplayAdded(displayId: Int) {}
++
++            override fun onDisplayRemoved(displayId: Int) {}
++
++            override fun onDisplayChanged(displayId: Int) {
++                if (isDestroyed) return
++                val currentDisplayId = display?.displayId ?: Display.DEFAULT_DISPLAY
++                if (displayId == currentDisplayId) {
++                    applySystemBarVisibility()
++                    localHwcClient?.refreshDisplayConfig()
++                }
++            }
++        }
+ 
+     private var clipboardManager: ClipboardManager? = null
+     private val primaryClipListener =
+@@ -156,6 +182,8 @@ class DisplayActivity : BaseActivity() {
+ 
+         clipboardManager = getSystemService(ClipboardManager::class.java)
+         clipboardManager?.addPrimaryClipChangedListener(primaryClipListener)
++        displayManager = getSystemService(DisplayManager::class.java)
++        displayManager?.registerDisplayListener(displayListener, mainHandler)
+         registerReceiver(
+             linuxStoppedReceiver,
+             IntentFilter(VmLauncherService.ACTION_LINUX_STOPPED),
+@@ -177,6 +205,7 @@ class DisplayActivity : BaseActivity() {
+             setupLocalDisplayAndInput()
+         }
+         setupUI()
++        updateSoftInputPolicy()
+         applyInitialEntryState()
+         handleSwitchIntent(intent, isNewIntent = false)
+     }
+@@ -185,7 +214,6 @@ class DisplayActivity : BaseActivity() {
+         super.onStart()
+         if (!switchingToAndroid && !isInPictureInPictureMode && !userExplicitlyUnlocked) {
+             isShortcutLocked = true
+-            mainView.shortcutLockActive = true
+             updateShortcutLockButtonUi()
+         }
+         if (debianVm == null && !isStoppingLinux) {
+@@ -200,6 +228,7 @@ class DisplayActivity : BaseActivity() {
+             startDisplayClient()
+         }
+         syncWindowTitle()
++        applyPointerSuppression()
+         updateDisplayRefreshRateLock()
+     }
+ 
+@@ -216,35 +245,94 @@ class DisplayActivity : BaseActivity() {
+         }
+         handleSwitchIntent(intent, isNewIntent = true)
+         mainView.requestFocus()
++        updateSoftInputPolicy()
++        localHwcClient?.refreshDisplayConfig()
+         updateDisplayRefreshRateLock()
+     }
+ 
+     override fun onResume() {
+         super.onResume()
+         isActivityResumed = true
++        updateSoftInputPolicy()
+         if (!switchingToAndroid) {
+             if (debianVm != null || java.io.File(filesDir, "ipc/display.sock").exists()) {
+                 startDisplayClient()
+             }
+             if (isFullscreenMode && !isInPictureInPictureMode) {
+                 makeFullscreen()
++            } else {
++                applySystemBarVisibility()
+             }
+             syncWindowTitle()
+             mainView.requestFocus()
+             applyPointerSuppression()
++            localHwcClient?.refreshDisplayConfig()
+         }
+         updateDisplayRefreshRateLock()
+     }
+ 
++    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
++        super.onTopResumedActivityChanged(isTopResumedActivity)
++        isTopResumed = isTopResumedActivity
++        if (isTopResumedActivity && !switchingToAndroid && !isInPictureInPictureMode) {
++            if (isFullscreenMode) {
++                ensureWindowFullscreenMode()
++                applySystemBarVisibility()
++            }
++            syncWindowTitle()
++            applyPointerSuppression()
++        }
++    }
++
++    override fun onConfigurationChanged(newConfig: Configuration) {
++        super.onConfigurationChanged(newConfig)
++        updateSoftInputPolicy()
++        applySystemBarVisibility()
++        if (isFullscreenMode && !isInPictureInPictureMode && isWindowInFreeformMode()) {
++            ensureWindowFullscreenMode()
++        } else if (!isWindowInFreeformMode()) {
++            fullscreenRetryCount = 0
++        }
++        localHwcClient?.refreshDisplayConfig()
++        syncWindowTitle()
++        applyPointerSuppression()
++    }
++
++    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
++        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
++        applySystemBarVisibility()
++        if (
++            isInMultiWindowMode &&
++                isFullscreenMode &&
++                !isInPictureInPictureMode &&
++                isWindowInFreeformMode()
++        ) {
++            ensureWindowFullscreenMode()
++        } else if (!isInMultiWindowMode) {
++            fullscreenRetryCount = 0
++        }
++        localHwcClient?.refreshDisplayConfig()
++        syncWindowTitle()
++        applyPointerSuppression()
++    }
++
+     override fun onPause() {
+         isActivityResumed = false
++        isTopResumed = false
++        if (::mainView.isInitialized && mainView.softImeRequested) {
++            mainView.softImeRequested = false
++        }
+         updateDisplayRefreshRateLock()
+         super.onPause()
+     }
+ 
+     override fun onStop() {
+         isActivityResumed = false
++        isTopResumed = false
+         switchingToAndroid = false
++        fullscreenRequestPending = false
++        fullscreenRetryCount = 0
++        mainHandler.removeCallbacks(retryFullscreenRunnable)
+         updateDisplayRefreshRateLock()
+         stopIpcObserver()
+         releaseAllLinuxKeys()
+@@ -256,6 +344,9 @@ class DisplayActivity : BaseActivity() {
+         mainHandler.removeCallbacks(hideBannerRunnable)
+         mainHandler.removeCallbacks(clearSuppressPipRunnable)
+         mainHandler.removeCallbacks(clearSwitchingToAndroidRunnable)
++        mainHandler.removeCallbacks(retryFullscreenRunnable)
++        displayManager?.unregisterDisplayListener(displayListener)
++        displayManager = null
+         stopIpcObserver()
+         try {
+             unregisterReceiver(linuxStoppedReceiver)
+@@ -301,8 +392,10 @@ class DisplayActivity : BaseActivity() {
+                 event.scanCode == 1 ||
+                 (event.scanCode == 158 && event.isFromSource(InputDevice.SOURCE_KEYBOARD))
+         ) {
+-            val allowForward =
+-                !isShortcutLocked || isInPictureInPictureMode || isSoftImeKeyEvent(event)
++            val nativeGrabOwnsKey =
++                (localHwcClient?.isNativeInputGrabActive() ?: isShortcutLocked) &&
++                    !isInPictureInPictureMode
++            val allowForward = !nativeGrabOwnsKey || isSoftImeKeyEvent(event)
+             if (allowForward) {
+                 localHwcClient?.sendKeyEvent(event)
+                 localDisplayClient?.sendKeyEvent(event)
+@@ -350,19 +443,8 @@ class DisplayActivity : BaseActivity() {
+         cursorView.visibility = View.GONE
+         val displaySockExists = java.io.File(filesDir, "ipc/display.sock").exists()
+         val useHwc = forceHwc || displaySockExists
+-        val width =
+-            if (useHwc) LocalLinuxHwcClient.DEFAULT_WIDTH else LocalLinuxDisplayClient.DEFAULT_WIDTH
+-        val height =
+-            if (useHwc) LocalLinuxHwcClient.DEFAULT_HEIGHT else LocalLinuxDisplayClient.DEFAULT_HEIGHT
+         (mainView.layoutParams as ConstraintLayout.LayoutParams).dimensionRatio = null
+-        updatePictureInPictureParamsForSize(width, height)
+-        mainView.post {
+-            if (!isDestroyed && !isInPictureInPictureMode) {
+-                updatePictureInPictureParamsForSize(width, height)
+-            }
+-        }
+         mainView.onLocalHotkey = { event -> handleLocalHotkey(event) }
+-        mainView.shortcutLockActive = isShortcutLocked
+         if (useHwc) {
+             val hwcClient =
+                 LocalLinuxHwcClient(
+@@ -377,18 +459,45 @@ class DisplayActivity : BaseActivity() {
+                             syncAndroidClipboardToLinux()
+                         }
+                     },
++                    onDesktopSizeChanged = { w, h ->
++                        if (!isDestroyed && !isInPictureInPictureMode) {
++                            updatePictureInPictureParamsForSize(w, h)
++                        }
++                    },
++                    onInputGrabChanged = {
++                        if (!isDestroyed) {
++                            applyPointerSuppression()
++                        }
++                    },
+                 )
+             localHwcClient = hwcClient
+             mainView.hwcClient = hwcClient
+             hwcClient.setInPictureInPicture(isInPictureInPictureMode)
+-            hwcClient.setShortcutGrabEnabled(
+-                isShortcutLocked && windowHasFocus && !isInPictureInPictureMode
+-            )
++            val initW = hwcClient.currentDesktopWidth
++            val initH = hwcClient.currentDesktopHeight
++            updatePictureInPictureParamsForSize(initW, initH)
++            mainView.post {
++                if (!isDestroyed && !isInPictureInPictureMode) {
++                    updatePictureInPictureParamsForSize(
++                        hwcClient.currentDesktopWidth,
++                        hwcClient.currentDesktopHeight,
++                    )
++                }
++            }
++            syncWindowTitle()
+             if (displaySockExists) {
+                 hwcClient.start()
+                 VmLauncherService.ensureLocalAudio(this)
+             }
+         } else {
++            val width = LocalLinuxDisplayClient.DEFAULT_WIDTH
++            val height = LocalLinuxDisplayClient.DEFAULT_HEIGHT
++            updatePictureInPictureParamsForSize(width, height)
++            mainView.post {
++                if (!isDestroyed && !isInPictureInPictureMode) {
++                    updatePictureInPictureParamsForSize(width, height)
++                }
++            }
+             val client =
+                 LocalLinuxDisplayClient(
+                     surfaceView = mainView,
+@@ -452,6 +561,7 @@ class DisplayActivity : BaseActivity() {
+     }
+ 
+     private fun initializeViews() {
++        displayRootLayout = findViewById(R.id.display_constraint_layout)
+         mainView = findViewById(R.id.surface_view)
+         cursorView = findViewById(R.id.cursor_surface_view)
+         pipButton = findViewById(R.id.pip_button)
+@@ -466,6 +576,10 @@ class DisplayActivity : BaseActivity() {
+         lockStatusBanner = findViewById(R.id.lock_status_banner)
+         linuxStartingOverlay = findViewById(R.id.linux_starting_overlay)
+         displayFlow = findViewById(R.id.display_flow)
++        ViewCompat.setOnApplyWindowInsetsListener(displayRootLayout) { v, insets ->
++            applyRootInsets(v, insets)
++            insets
++        }
+         applyPointerSuppression()
+     }
+ 
+@@ -670,6 +784,7 @@ class DisplayActivity : BaseActivity() {
+     }
+ 
+     private fun setToolbarVisible(visible: Boolean) {
++        val wasVisible = isToolbarVisible
+         isToolbarVisible = visible
+         val vis = if (visible) View.VISIBLE else View.GONE
+         displayFlow.visibility = vis
+@@ -681,10 +796,20 @@ class DisplayActivity : BaseActivity() {
+         restartDesktopButton.visibility = if (visible && debianVm == null) View.VISIBLE else View.GONE
+         stopLinuxButton.visibility = if (visible && debianVm == null) View.VISIBLE else View.GONE
+         shortcutLockButton.visibility = vis
++        if (visible && !wasVisible) {
++            releaseAllLinuxKeys()
++        }
+         if (!visible) {
+             modifierKeysView?.isVisible = false
+             modifierKeysContainer.visibility = View.GONE
++            if (::mainView.isInitialized && mainView.softImeRequested && hasHardwareQwertyKeyboard()) {
++                mainView.softImeRequested = false
++                updateSoftInputPolicy()
++                getSystemService(InputMethodManager::class.java)?.restartInput(mainView)
++            }
+         }
++        applySystemBarVisibility()
++        syncWindowTitle()
+         applyPointerSuppression()
+     }
+ 
+@@ -711,8 +836,21 @@ class DisplayActivity : BaseActivity() {
+         lockStatusBanner.visibility = View.GONE
+     }
+ 
++    private fun shouldLockHardwareInput(): Boolean =
++        isShortcutLocked &&
++            windowHasFocus &&
++            !isInPictureInPictureMode &&
++            !isToolbarVisible &&
++            !isStartingLinux &&
++            !isRestartingDesktop &&
++            !isStoppingLinux &&
++            !switchingToAndroid
++
+     private fun syncWindowTitle() {
+-        val shouldLock = isShortcutLocked && windowHasFocus && !isInPictureInPictureMode
++        val shouldLock = shouldLockHardwareInput()
++        if (::mainView.isInitialized) {
++            mainView.shortcutLockActive = shouldLock
++        }
+         localHwcClient?.setShortcutGrabEnabled(shouldLock)
+         val targetTitle =
+             if (shouldLock) {
+@@ -841,9 +979,11 @@ class DisplayActivity : BaseActivity() {
+     }
+ 
+     private fun applyPointerSuppression() {
+-        if (isDestroyed) return
+-        val hideAndroidCursor =
+-            isShortcutLocked && windowHasFocus && !isInPictureInPictureMode && !isToolbarVisible
++        if (isDestroyed || !::mainView.isInitialized) return
++        val shouldLock = shouldLockHardwareInput()
++        val nativeGrabActive = localHwcClient?.isNativeInputGrabActive() ?: shouldLock
++        val hideAndroidCursor = shouldLock && nativeGrabActive
++        mainView.hideAndroidCursor = hideAndroidCursor
+         val targetIcon =
+             if (hideAndroidCursor) {
+                 PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
+@@ -851,13 +991,21 @@ class DisplayActivity : BaseActivity() {
+                 null
+             }
+         window?.decorView?.pointerIcon = targetIcon
+-        findViewById<View>(R.id.display_constraint_layout)?.pointerIcon = targetIcon
++        if (::displayRootLayout.isInitialized) {
++            displayRootLayout.pointerIcon = targetIcon
++        }
+         mainView.pointerIcon = targetIcon
+ 
+         val wantCapture =
+             when {
+-                !windowHasFocus || isInPictureInPictureMode || isToolbarVisible -> false
+-                isShortcutLocked -> true
++                !windowHasFocus ||
++                    isInPictureInPictureMode ||
++                    isToolbarVisible ||
++                    isStartingLinux ||
++                    isRestartingDesktop ||
++                    isStoppingLinux ||
++                    switchingToAndroid -> false
++                hideAndroidCursor -> true
+                 else -> manualPointerCapture
+             }
+         if (wantCapture) {
+@@ -937,6 +1085,8 @@ class DisplayActivity : BaseActivity() {
+     private fun startLinuxDesktopOnDemand() {
+         if (isStartingLinux || isStoppingLinux || debianVm != null || rpcExecutor.isShutdown) return
+         isStartingLinux = true
++        syncWindowTitle()
++        applyPointerSuppression()
+         linuxStartingOverlay.setText(R.string.start_linux_in_progress)
+         linuxStartingOverlay.visibility = View.VISIBLE
+         rpcExecutor.execute {
+@@ -945,6 +1095,7 @@ class DisplayActivity : BaseActivity() {
+                 if (isDestroyed || isFinishing) return@runOnUiThread
+                 isStartingLinux = false
+                 if (res.isSuccess) {
++                    syncWindowTitle()
+                     if (localHwcClient != null) {
+                         localHwcClient?.reconnect()
+                     } else {
+@@ -961,6 +1112,8 @@ class DisplayActivity : BaseActivity() {
+                     mainView.requestFocus()
+                     updateDisplayRefreshRateLock()
+                 } else {
++                    syncWindowTitle()
++                    applyPointerSuppression()
+                     val err = res.exceptionOrNull()?.message ?: "unknown error"
+                     linuxStartingOverlay.text = getString(R.string.start_linux_failed, err)
+                     Toast.makeText(
+@@ -1021,6 +1174,8 @@ class DisplayActivity : BaseActivity() {
+         restartDesktopButton.isEnabled = false
+         stopLinuxButton.isEnabled = false
+         releaseAllLinuxKeys()
++        syncWindowTitle()
++        applyPointerSuppression()
+         Toast.makeText(this, R.string.restart_desktop_in_progress, Toast.LENGTH_SHORT).show()
+         rpcExecutor.execute {
+             val res = LocalLinuxHwcClient.restartDesktop(applicationContext)
+@@ -1030,6 +1185,9 @@ class DisplayActivity : BaseActivity() {
+                 restartDesktopButton.isEnabled = true
+                 stopLinuxButton.isEnabled = true
+                 if (res.isSuccess) {
++                    setToolbarVisible(false)
++                    makeFullscreen()
++                    syncWindowTitle()
+                     if (localHwcClient != null) {
+                         localHwcClient?.reconnect()
+                     } else {
+@@ -1042,14 +1200,14 @@ class DisplayActivity : BaseActivity() {
+                     }
+                     VmLauncherService.ensureLocalAudio(this)
+                     syncWindowTitle()
+-                    setToolbarVisible(false)
+-                    makeFullscreen()
+                     mainView.requestFocus()
+                     applyPointerSuppression()
+                     updateDisplayRefreshRateLock()
+                     Toast.makeText(this, R.string.restart_desktop_success, Toast.LENGTH_SHORT)
+                         .show()
+                 } else {
++                    syncWindowTitle()
++                    applyPointerSuppression()
+                     val err = res.exceptionOrNull()?.message ?: "unknown error"
+                     Toast.makeText(
+                         this,
+@@ -1096,20 +1254,192 @@ class DisplayActivity : BaseActivity() {
+         }
+     }
+ 
++    private fun hasHardwareQwertyKeyboard(): Boolean =
++        resources.configuration.keyboard == Configuration.KEYBOARD_QWERTY
++
++    private fun updateSoftInputPolicy() {
++        if (isDestroyed || !::mainView.isInitialized) return
++        val hwQwerty = hasHardwareQwertyKeyboard()
++        val stateFlag =
++            when {
++                mainView.softImeRequested -> WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
++                hwQwerty -> WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
++                else -> WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
++            }
++        val adjustMode =
++            window.attributes.softInputMode and WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST
++        window.setSoftInputMode(stateFlag or adjustMode)
++        if (hwQwerty && !mainView.softImeRequested) {
++            val imm = getSystemService(InputMethodManager::class.java)
++            val token = mainView.windowToken ?: window.decorView.windowToken
++            if (token != null) {
++                imm?.hideSoftInputFromWindow(token, 0)
++            }
++        }
++    }
++
+     private fun showSoftKeyboard() {
++        mainView.softImeRequested = true
++        updateSoftInputPolicy()
+         mainView.requestFocus()
+         val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
++        imm.restartInput(mainView)
+         imm.showSoftInput(mainView, InputMethodManager.SHOW_IMPLICIT)
+     }
+ 
+-    private fun makeFullscreen() {
+-        isFullscreenMode = true
+-        WindowCompat.setDecorFitsSystemWindows(window, false)
++    private fun applyRootInsets(v: View, insets: WindowInsetsCompat) {
++        if (isFullscreenMode && !isToolbarVisible && !isInPictureInPictureMode) {
++            if (
++                v.paddingLeft != 0 ||
++                    v.paddingTop != 0 ||
++                    v.paddingRight != 0 ||
++                    v.paddingBottom != 0
++            ) {
++                v.setPadding(0, 0, 0, 0)
++            }
++            return
++        }
++        val bars =
++            insets.getInsets(
++                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
++            )
++        if (
++            v.paddingLeft != bars.left ||
++                v.paddingTop != bars.top ||
++                v.paddingRight != bars.right ||
++                v.paddingBottom != bars.bottom
++        ) {
++            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
++        }
++    }
++
++    private fun applySystemBarVisibility() {
++        if (isDestroyed) return
++        val hideBars = isFullscreenMode && !isToolbarVisible && !isInPictureInPictureMode
++        WindowCompat.setDecorFitsSystemWindows(window, !hideBars)
+         WindowInsetsControllerCompat(window, window.decorView).apply {
+-            hide(WindowInsetsCompat.Type.systemBars())
+-            systemBarsBehavior =
+-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
++            val barTypes =
++                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.captionBar()
++            if (hideBars) {
++                hide(barTypes)
++                systemBarsBehavior =
++                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
++            } else {
++                show(barTypes)
++                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
++            }
++        }
++        if (::displayRootLayout.isInitialized) {
++            val rootInsets = ViewCompat.getRootWindowInsets(displayRootLayout)
++            if (rootInsets != null) {
++                applyRootInsets(displayRootLayout, rootInsets)
++            } else if (hideBars) {
++                displayRootLayout.setPadding(0, 0, 0, 0)
++            }
++            ViewCompat.requestApplyInsets(displayRootLayout)
++        }
++    }
++
++    private fun isWindowInFreeformMode(): Boolean =
++        resources.configuration.windowConfiguration.windowingMode ==
++            WindowConfiguration.WINDOWING_MODE_FREEFORM
++
++    private fun ensureWindowFullscreenMode() {
++        if (
++            isDestroyed ||
++                isFinishing ||
++                !isFullscreenMode ||
++                isInPictureInPictureMode ||
++                switchingToAndroid
++        ) {
++            return
++        }
++        if (!isWindowInFreeformMode()) {
++            fullscreenRetryCount = 0
++            return
++        }
++        if (!isTopResumed && !windowHasFocus) {
++            return
++        }
++        if (fullscreenRequestPending) {
++            return
++        }
++        fullscreenRequestPending = true
++        Log.i(TAG, "Requesting FULLSCREEN_MODE_REQUEST_ENTER on display=${display?.displayId}")
++        requestFullscreenMode(
++            FULLSCREEN_MODE_REQUEST_ENTER,
++            object : OutcomeReceiver<Void, Throwable> {
++                override fun onResult(result: Void?) {
++                    mainHandler.post {
++                        fullscreenRequestPending = false
++                        fullscreenRetryCount = 0
++                        enteredWindowFullscreenViaApi = true
++                        if (!isDestroyed && isFullscreenMode && !isInPictureInPictureMode) {
++                            applySystemBarVisibility()
++                            localHwcClient?.refreshDisplayConfig()
++                        }
++                    }
++                }
++
++                override fun onError(error: Throwable) {
++                    mainHandler.post {
++                        fullscreenRequestPending = false
++                        Log.w(TAG, "FULLSCREEN_MODE_REQUEST_ENTER rejected: ${error.message}")
++                        if (
++                            !isDestroyed &&
++                                isFullscreenMode &&
++                                !isInPictureInPictureMode &&
++                                isWindowInFreeformMode() &&
++                                fullscreenRetryCount < MAX_FULLSCREEN_RETRIES
++                        ) {
++                            fullscreenRetryCount++
++                            mainHandler.removeCallbacks(retryFullscreenRunnable)
++                            mainHandler.postDelayed(retryFullscreenRunnable, 200L)
++                        }
++                    }
++                }
++            },
++        )
++    }
++
++    private fun requestExitWindowFullscreenIfNeeded() {
++        mainHandler.removeCallbacks(retryFullscreenRunnable)
++        fullscreenRetryCount = 0
++        if (!enteredWindowFullscreenViaApi || isDestroyed || isFinishing) {
++            return
++        }
++        if (
++            resources.configuration.windowConfiguration.windowingMode !=
++                WindowConfiguration.WINDOWING_MODE_FULLSCREEN
++        ) {
++            enteredWindowFullscreenViaApi = false
++            return
+         }
++        requestFullscreenMode(
++            FULLSCREEN_MODE_REQUEST_EXIT,
++            object : OutcomeReceiver<Void, Throwable> {
++                override fun onResult(result: Void?) {
++                    mainHandler.post {
++                        enteredWindowFullscreenViaApi = false
++                        if (!isDestroyed) {
++                            applySystemBarVisibility()
++                            localHwcClient?.refreshDisplayConfig()
++                        }
++                    }
++                }
++
++                override fun onError(error: Throwable) {
++                    mainHandler.post {
++                        Log.w(TAG, "FULLSCREEN_MODE_REQUEST_EXIT rejected: ${error.message}")
++                    }
++                }
++            },
++        )
++    }
++
++    private fun makeFullscreen() {
++        isFullscreenMode = true
++        applySystemBarVisibility()
+         fullscreenButton.setIconResource(R.drawable.ic_fullscreen_exit)
+         requestedOrientation =
+             if (isPortraitOnlyDevice()) {
+@@ -1117,15 +1447,13 @@ class DisplayActivity : BaseActivity() {
+             } else {
+                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+             }
++        ensureWindowFullscreenMode()
+     }
+ 
+     private fun exitFullscreen() {
+         isFullscreenMode = false
+-        WindowCompat.setDecorFitsSystemWindows(window, true)
+-        WindowInsetsControllerCompat(window, window.decorView).apply {
+-            show(WindowInsetsCompat.Type.systemBars())
+-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+-        }
++        requestExitWindowFullscreenIfNeeded()
++        applySystemBarVisibility()
+         fullscreenButton.setIconResource(R.drawable.ic_fullscreen)
+         requestedOrientation =
+             if (isPortraitOnlyDevice()) {
+@@ -1137,7 +1465,9 @@ class DisplayActivity : BaseActivity() {
+ 
+     private fun isFullscreen(): Boolean {
+         val insets = ViewCompat.getRootWindowInsets(window.decorView)
+-        return insets?.isVisible(WindowInsetsCompat.Type.statusBars()) == false
++        return isFullscreenMode &&
++            !isWindowInFreeformMode() &&
++            insets?.isVisible(WindowInsetsCompat.Type.statusBars()) != true
+     }
+ 
+     override fun onWindowFocusChanged(hasFocus: Boolean) {
+@@ -1150,11 +1480,15 @@ class DisplayActivity : BaseActivity() {
+             applyPointerSuppression()
+             return
+         }
++        updateSoftInputPolicy()
+         if (isFullscreenMode && !isInPictureInPictureMode) {
+             makeFullscreen()
++        } else {
++            applySystemBarVisibility()
+         }
+         syncWindowTitle()
+         applyPointerSuppression()
++        localHwcClient?.refreshDisplayConfig()
+         if (!isInPictureInPictureMode) {
+             syncAndroidClipboardToLinux()
+         }
+@@ -1212,6 +1546,7 @@ class DisplayActivity : BaseActivity() {
+         private const val LINUX_KEY_LOCK_SUFFIX = " #LINUX_KEY_LOCK"
+         private const val LOCK_BANNER_TIMEOUT_MS = 1800L
+         private const val CLIPBOARD_SUPPRESS_MS = 1500L
++        private const val MAX_FULLSCREEN_RETRIES = 3
+ 
+         /**
+          * Map of button IDs to Linux key codes. The key codes are defined in
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+index 61134b7..b060de3 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+@@ -16,6 +16,7 @@
+ package com.android.virtualization.terminal
+ 
+ import android.content.Context
++import android.content.res.Configuration
+ import android.system.virtualmachine.VirtualMachine
+ import android.text.InputType
+ import android.util.AttributeSet
+@@ -34,7 +35,9 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+     var displayClient: LocalLinuxDisplayClient? = null
+     var hwcClient: LocalLinuxHwcClient? = null
+     var localKeyCallback: ((KeyEvent) -> Boolean)? = null
+-    var shortcutLockActive: Boolean = true
++    var shortcutLockActive: Boolean = false
++    var softImeRequested: Boolean = false
++    var hideAndroidCursor: Boolean = false
+         set(value) {
+             field = value
+             pointerIcon =
+@@ -49,16 +52,27 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+     init {
+         setFocusable(true)
+         setFocusableInTouchMode(true)
+-        pointerIcon = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+     }
+ 
+     override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
+-        if (shortcutLockActive) {
++        if (hideAndroidCursor) {
+             return PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+         }
+         return super.onResolvePointerIcon(event, pointerIndex)
+     }
+ 
++    private fun hasHardwareQwertyKeyboard(): Boolean =
++        resources.configuration.keyboard == Configuration.KEYBOARD_QWERTY
++
++    private fun isNativeInputGrabActive(): Boolean {
++        val client = hwcClient
++        return if (client != null) {
++            client.isNativeInputGrabActive()
++        } else {
++            shortcutLockActive
++        }
++    }
++
+     private fun isSoftImeKeyEvent(event: KeyEvent): Boolean {
+         if ((event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) {
+             return true
+@@ -89,15 +103,18 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         if (onLocalHotkey?.invoke(event) == true) {
+             return true
+         }
+-        if (shortcutLockActive) {
+-            if (isAndroidPassthroughKey(keyCode)) {
+-                return super.onKeyPreIme(keyCode, event)
+-            }
++        if (isAndroidPassthroughKey(keyCode)) {
++            return super.onKeyPreIme(keyCode, event)
++        }
++        if (isNativeInputGrabActive()) {
+             if (isSoftImeKeyEvent(event)) {
+                 forwardKeyEvent(event)?.let { return it }
+             }
+             return true
+         }
++        if (!isSoftImeKeyEvent(event) && !softImeRequested) {
++            forwardKeyEvent(event)?.let { return it }
++        }
+         return super.onKeyPreIme(keyCode, event)
+     }
+ 
+@@ -108,7 +125,7 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         if (onLocalHotkey?.invoke(event) == true) {
+             return true
+         }
+-        if (shortcutLockActive) {
++        if (isNativeInputGrabActive()) {
+             if (isSoftImeKeyEvent(event)) {
+                 forwardKeyEvent(event)?.let { return it }
+             }
+@@ -234,7 +251,7 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+             if (onLocalHotkey?.invoke(event) == true) {
+                 return true
+             }
+-            if (shortcutLockActive && !isSoftImeKeyEvent(event)) {
++            if (isNativeInputGrabActive() && !isSoftImeKeyEvent(event)) {
+                 return !isAndroidPassthroughKey(event.keyCode)
+             }
+             forwardKeyEvent(event)?.let { return it }
+@@ -302,7 +319,14 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         }
+     }
+ 
++    override fun onCheckIsTextEditor(): Boolean =
++        !hasHardwareQwertyKeyboard() || softImeRequested
++
+     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
++        if (hasHardwareQwertyKeyboard() && !softImeRequested) {
++            outAttrs.inputType = InputType.TYPE_NULL
++            return null
++        }
+         outAttrs.inputType =
+             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+         outAttrs.imeOptions =
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+index bd6780a..8fc91ba 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+@@ -16,12 +16,15 @@
+ package com.android.virtualization.terminal
+ 
+ import android.content.Context
++import android.content.res.Configuration
+ import android.net.LocalSocket
+ import android.net.LocalSocketAddress
+ import android.os.Handler
+ import android.os.Looper
+ import android.util.Log
++import android.view.Display
+ import android.view.InputDevice
++import android.view.KeyCharacterMap
+ import android.view.KeyEvent
+ import android.view.MotionEvent
+ import android.view.Surface
+@@ -31,6 +34,7 @@ import java.io.BufferedReader
+ import java.io.File
+ import java.io.InputStreamReader
+ import java.nio.charset.StandardCharsets
++import kotlin.math.roundToInt
+ import org.json.JSONObject
+ 
+ /**
+@@ -45,15 +49,39 @@ class LocalLinuxHwcClient(
+     private val onServerCutText: (String) -> Unit,
+     private val onHotkey: (Int) -> Unit,
+     private val onConnected: () -> Unit = {},
++    private val onDesktopSizeChanged: (Int, Int) -> Unit = { _, _ -> },
++    private val onInputGrabChanged: (Boolean) -> Unit = {},
+ ) {
++    private data class DisplayTarget(
++        val width: Int,
++        val height: Int,
++        val refreshMhz: Int,
++        val scaleX1000: Int,
++        val allowFpsVote: Boolean,
++    )
++
+     private val mainHandler = Handler(Looper.getMainLooper())
+     private val stateLock = Any()
++    private val inputStateLock = Any()
+ 
+     private var nativeHandle: Long = 0L
+     private var started: Boolean = false
+-    private var destroyed: Boolean = false
+-    private var inPictureInPicture: Boolean = false
++    @Volatile private var destroyed: Boolean = false
++    @Volatile private var inPictureInPicture: Boolean = false
+     private var lastMouseButtons: Int = 0
++    private var syntheticTouchpadLeft: Boolean = false
++    private var hasCapturedTouchpadPos: Boolean = false
++    private var lastCapturedTouchpadX: Float = 0f
++    private var lastCapturedTouchpadY: Float = 0f
++    private val pressedLinuxKeys = LinkedHashSet<Int>()
++    private var lastAppliedTarget: DisplayTarget
++    private var pendingDisplayConfigRunnable: Runnable? = null
++
++    val currentDesktopWidth: Int
++        get() = synchronized(stateLock) { lastAppliedTarget.width }
++
++    val currentDesktopHeight: Int
++        get() = synchronized(stateLock) { lastAppliedTarget.height }
+ 
+     private val surfaceCallback =
+         object : SurfaceHolder.Callback {
+@@ -63,6 +91,11 @@ class LocalLinuxHwcClient(
+                     val w = surfaceView.width.coerceAtLeast(1)
+                     val ht = surfaceView.height.coerceAtLeast(1)
+                     nativeSetSurface(h, holder.surface, w, ht)
++                    if (w >= MIN_DESKTOP_WIDTH && ht >= MIN_DESKTOP_HEIGHT) {
++                        scheduleDisplayConfigSync(w, ht, immediate = false)
++                    } else {
++                        scheduleDisplayConfigSync(immediate = false)
++                    }
+                 }
+             }
+ 
+@@ -75,6 +108,9 @@ class LocalLinuxHwcClient(
+                 val h = synchronized(stateLock) { nativeHandle }
+                 if (h != 0L) {
+                     nativeUpdateSurfaceSize(h, width, height)
++                    if (!inPictureInPicture && width >= MIN_DESKTOP_WIDTH && height >= MIN_DESKTOP_HEIGHT) {
++                        scheduleDisplayConfigSync(width, height, immediate = false)
++                    }
+                 }
+             }
+ 
+@@ -87,10 +123,23 @@ class LocalLinuxHwcClient(
+         }
+ 
+     init {
++        val initialTarget = computeDisplayTarget()
++        lastAppliedTarget = initialTarget
++
+         val ipcDir = File(surfaceView.context.filesDir, "ipc")
+         val displaySock = File(ipcDir, "display.sock").absolutePath
+         val inputSock = File(ipcDir, "input.sock").absolutePath
+-        nativeHandle = nativeCreate(this, displaySock, inputSock)
++        nativeHandle =
++            nativeCreate(
++                this,
++                displaySock,
++                inputSock,
++                initialTarget.width,
++                initialTarget.height,
++                initialTarget.refreshMhz,
++                initialTarget.scaleX1000,
++                initialTarget.allowFpsVote,
++            )
+         if (nativeHandle == 0L) {
+             Log.e(TAG, "Failed to initialize native HWC swapchain client")
+         }
+@@ -101,8 +150,8 @@ class LocalLinuxHwcClient(
+             nativeSetSurface(
+                 nativeHandle,
+                 currentSurface,
+-                surfaceView.width.coerceAtLeast(DEFAULT_WIDTH),
+-                surfaceView.height.coerceAtLeast(DEFAULT_HEIGHT),
++                surfaceView.width.coerceAtLeast(initialTarget.width),
++                surfaceView.height.coerceAtLeast(initialTarget.height),
+             )
+         }
+ 
+@@ -112,7 +161,175 @@ class LocalLinuxHwcClient(
+         surfaceView.setOnCapturedPointerListener { _, event -> handleCapturedPointerEvent(event) }
+     }
+ 
++    private fun computeDisplayTarget(
++        explicitWidth: Int = 0,
++        explicitHeight: Int = 0,
++    ): DisplayTarget {
++        val disp = surfaceView.display ?: surfaceView.context.display
++        val displayId = disp?.displayId ?: Display.DEFAULT_DISPLAY
++        val isInternal = displayId == Display.DEFAULT_DISPLAY
++
++        val (rawW, rawH) =
++            when {
++                explicitWidth >= MIN_DESKTOP_WIDTH && explicitHeight >= MIN_DESKTOP_HEIGHT ->
++                    explicitWidth to explicitHeight
++                surfaceView.width >= MIN_DESKTOP_WIDTH &&
++                    surfaceView.height >= MIN_DESKTOP_HEIGHT ->
++                    surfaceView.width to surfaceView.height
++                else -> {
++                    val mode = disp?.mode
++                    if (
++                        mode != null &&
++                            mode.physicalWidth >= MIN_DESKTOP_WIDTH &&
++                            mode.physicalHeight >= MIN_DESKTOP_HEIGHT
++                    ) {
++                        val isPortrait =
++                            surfaceView.context.resources.configuration.orientation ==
++                                Configuration.ORIENTATION_PORTRAIT
++                        val needsSwap =
++                            (isPortrait && mode.physicalWidth > mode.physicalHeight) ||
++                                (!isPortrait && mode.physicalWidth < mode.physicalHeight)
++                        if (needsSwap) {
++                            mode.physicalHeight to mode.physicalWidth
++                        } else {
++                            mode.physicalWidth to mode.physicalHeight
++                        }
++                    } else {
++                        DEFAULT_WIDTH to DEFAULT_HEIGHT
++                    }
++                }
++            }
++
++        var w = rawW.coerceIn(MIN_DESKTOP_WIDTH, MAX_DESKTOP_WIDTH) and 1.inv()
++        var h = rawH.coerceIn(MIN_DESKTOP_HEIGHT, MAX_DESKTOP_HEIGHT) and 1.inv()
++        if (w < MIN_DESKTOP_WIDTH) w = MIN_DESKTOP_WIDTH
++        if (h < MIN_DESKTOP_HEIGHT) h = MIN_DESKTOP_HEIGHT
++
++        val refreshHz =
++            if (isInternal) {
++                val activeMode = disp?.mode
++                val matchingMax =
++                    disp?.supportedModes
++                        ?.filter { mode ->
++                            activeMode == null ||
++                                (mode.physicalWidth == activeMode.physicalWidth &&
++                                    mode.physicalHeight == activeMode.physicalHeight)
++                        }
++                        ?.maxByOrNull { it.refreshRate }
++                        ?.refreshRate
++                (matchingMax ?: activeMode?.refreshRate ?: disp?.refreshRate ?: 144f)
++                    .takeIf { it in 24f..240f } ?: 144f
++            } else {
++                (disp?.mode?.refreshRate?.takeIf { it in 24f..240f }
++                    ?: disp?.refreshRate?.takeIf { it in 24f..240f }
++                    ?: 60f)
++            }
++        val refreshMhz = (refreshHz * 1000f).roundToInt().coerceIn(24_000, 240_000)
++
++        val scaleX1000 =
++            if (isInternal) {
++                2000
++            } else {
++                val maxDim = maxOf(w, h)
++                when {
++                    maxDim <= 1920 -> 1000
++                    maxDim <= 2880 -> 1250
++                    else -> 1500
++                }
++            }
++
++        return DisplayTarget(
++            width = w,
++            height = h,
++            refreshMhz = refreshMhz,
++            scaleX1000 = scaleX1000,
++            allowFpsVote = isInternal,
++        )
++    }
++
++    private fun scheduleDisplayConfigSync(
++        explicitWidth: Int = 0,
++        explicitHeight: Int = 0,
++        immediate: Boolean = false,
++    ) {
++        if (destroyed || inPictureInPicture) return
++        pendingDisplayConfigRunnable?.let { mainHandler.removeCallbacks(it) }
++        pendingDisplayConfigRunnable = null
++        if (immediate) {
++            applyDisplayConfigSync(explicitWidth, explicitHeight)
++            return
++        }
++        val runnable = Runnable {
++            pendingDisplayConfigRunnable = null
++            applyDisplayConfigSync(explicitWidth, explicitHeight)
++        }
++        pendingDisplayConfigRunnable = runnable
++        mainHandler.postDelayed(runnable, DISPLAY_RESIZE_DEBOUNCE_MS)
++    }
++
++    private fun applyDisplayConfigSync(explicitWidth: Int = 0, explicitHeight: Int = 0) {
++        if (destroyed || inPictureInPicture) return
++        if (
++            explicitWidth > 0 &&
++                explicitHeight > 0 &&
++                (explicitWidth < MIN_DESKTOP_WIDTH || explicitHeight < MIN_DESKTOP_HEIGHT)
++        ) {
++            return
++        }
++        if (
++            explicitWidth == 0 &&
++                surfaceView.width > 0 &&
++                surfaceView.height > 0 &&
++                (surfaceView.width < MIN_DESKTOP_WIDTH || surfaceView.height < MIN_DESKTOP_HEIGHT)
++        ) {
++            return
++        }
++
++        val target = computeDisplayTarget(explicitWidth, explicitHeight)
++        val h: Long
++        val sizeChanged: Boolean
++        synchronized(stateLock) {
++            if (destroyed || nativeHandle == 0L) return
++            if (target == lastAppliedTarget) return
++            sizeChanged =
++                target.width != lastAppliedTarget.width ||
++                    target.height != lastAppliedTarget.height
++            lastAppliedTarget = target
++            h = nativeHandle
++        }
++        Log.i(
++            TAG,
++            "Applying HWC display config: ${target.width}x${target.height}@${target.refreshMhz}mHz " +
++                "scale=${target.scaleX1000} fpsVote=${target.allowFpsVote}",
++        )
++        nativeConfigureDisplay(
++            h,
++            target.width,
++            target.height,
++            target.refreshMhz,
++            target.scaleX1000,
++            target.allowFpsVote,
++        )
++        if (sizeChanged) {
++            mainHandler.post {
++                if (!destroyed) {
++                    onDesktopSizeChanged(target.width, target.height)
++                }
++            }
++        }
++    }
++
++    fun refreshDisplayConfig(immediate: Boolean = false) {
++        scheduleDisplayConfigSync(immediate = immediate)
++    }
++
++    fun isNativeInputGrabActive(): Boolean {
++        val h = synchronized(stateLock) { nativeHandle }
++        return h != 0L && nativeIsInputGrabActive(h)
++    }
++
+     fun start() {
++        applyDisplayConfigSync()
+         synchronized(stateLock) {
+             if (destroyed || nativeHandle == 0L) return
+             nativeSetVisible(nativeHandle, true)
+@@ -138,9 +355,15 @@ class LocalLinuxHwcClient(
+     }
+ 
+     fun reconnect() {
++        applyDisplayConfigSync()
++        synchronized(inputStateLock) {
++            lastMouseButtons = 0
++            syntheticTouchpadLeft = false
++            hasCapturedTouchpadPos = false
++            pressedLinuxKeys.clear()
++        }
+         synchronized(stateLock) {
+             if (destroyed || nativeHandle == 0L) return
+-            lastMouseButtons = 0
+             if (started) {
+                 started = false
+                 nativeStop(nativeHandle)
+@@ -152,6 +375,8 @@ class LocalLinuxHwcClient(
+     }
+ 
+     fun destroy() {
++        pendingDisplayConfigRunnable?.let { mainHandler.removeCallbacks(it) }
++        pendingDisplayConfigRunnable = null
+         val handleToFree: Long
+         synchronized(stateLock) {
+             if (destroyed) return
+@@ -173,6 +398,9 @@ class LocalLinuxHwcClient(
+ 
+     fun setInPictureInPicture(inPip: Boolean) {
+         inPictureInPicture = inPip
++        if (!inPip) {
++            scheduleDisplayConfigSync(immediate = false)
++        }
+     }
+ 
+     fun setShortcutGrabEnabled(enabled: Boolean) {
+@@ -203,10 +431,18 @@ class LocalLinuxHwcClient(
+     fun sendLinuxKeyCode(linuxCode: Short, down: Boolean) {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h != 0L && linuxCode > 0) {
++            val code = linuxCode.toInt()
++            synchronized(inputStateLock) {
++                if (down) {
++                    pressedLinuxKeys.add(code)
++                } else {
++                    pressedLinuxKeys.remove(code)
++                }
++            }
+             nativeSendUnlockedKeyMouse(
+                 h,
+                 KIND_KEY,
+-                linuxCode.toInt(),
++                code,
+                 if (down) 1 else 0,
+                 0f,
+                 0f,
+@@ -216,6 +452,33 @@ class LocalLinuxHwcClient(
+         }
+     }
+ 
++    private fun isSoftImeKeyEvent(event: KeyEvent): Boolean {
++        if ((event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) {
++            return true
++        }
++        if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD || event.deviceId < 0) {
++            return true
++        }
++        val dev = event.device
++        return dev == null || dev.isVirtual
++    }
++
++    private fun resolveLinuxKeyCode(event: KeyEvent): Int {
++        if (!isSoftImeKeyEvent(event)) {
++            val rawScan = event.scanCode
++            if (rawScan == 158 && event.isFromSource(InputDevice.SOURCE_KEYBOARD)) {
++                return 1 // Xiaomi keyboard cover Esc sends KEY_BACK (158)
++            }
++            if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
++                return 1
++            }
++            if (rawScan in 1..0x2ff) {
++                return rawScan
++            }
++        }
++        return androidKeyCodeToLinux(event.keyCode)
++    }
++
+     fun sendKeyEvent(event: KeyEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L) return false
+@@ -232,13 +495,38 @@ class LocalLinuxHwcClient(
+         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) {
+             return false
+         }
+-        val state = if (event.action == KeyEvent.ACTION_DOWN) 1 else 0
+-        val linuxCode = androidKeyCodeToLinux(event.keyCode)
++        val down = event.action == KeyEvent.ACTION_DOWN
++        val linuxCode = resolveLinuxKeyCode(event)
+         if (linuxCode > 0) {
+-            nativeSendUnlockedKeyMouse(h, KIND_KEY, linuxCode, state, 0f, 0f, 0f, 0f)
++            val shouldSend =
++                synchronized(inputStateLock) {
++                    if (down) {
++                        if (event.repeatCount > 0 && pressedLinuxKeys.contains(linuxCode)) {
++                            false
++                        } else {
++                            pressedLinuxKeys.add(linuxCode)
++                            true
++                        }
++                    } else {
++                        pressedLinuxKeys.remove(linuxCode)
++                        true
++                    }
++                }
++            if (shouldSend) {
++                nativeSendUnlockedKeyMouse(
++                    h,
++                    KIND_KEY,
++                    linuxCode,
++                    if (down) 1 else 0,
++                    0f,
++                    0f,
++                    0f,
++                    0f,
++                )
++            }
+             return true
+         }
+-        if (state == 1 && event.unicodeChar > 0) {
++        if (down && event.unicodeChar > 0) {
+             val text = String(Character.toChars(event.unicodeChar))
+             sendUnicodeText(text)
+             return true
+@@ -248,10 +536,21 @@ class LocalLinuxHwcClient(
+ 
+     fun releaseAllKeys() {
+         val h = synchronized(stateLock) { nativeHandle }
+-        if (h != 0L && lastMouseButtons != 0) {
+-            emitMouseButtonDiff(h, 0, 0.5f, 0.5f)
++        val keysToRelease: List<Int>
++        synchronized(inputStateLock) {
++            keysToRelease = pressedLinuxKeys.toList()
++            pressedLinuxKeys.clear()
++            syntheticTouchpadLeft = false
++            hasCapturedTouchpadPos = false
++        }
++        if (h != 0L) {
++            for (code in keysToRelease) {
++                nativeSendUnlockedKeyMouse(h, KIND_KEY, code, 0, 0f, 0f, 0f, 0f)
++            }
++            emitMouseButtonDiff(h, 0, 0f, 0f)
++        } else {
++            synchronized(inputStateLock) { lastMouseButtons = 0 }
+         }
+-        lastMouseButtons = 0
+     }
+ 
+     @Keep
+@@ -270,6 +569,15 @@ class LocalLinuxHwcClient(
+         mainHandler.post { onConnected() }
+     }
+ 
++    @Keep
++    private fun onNativeInputGrabChanged(active: Boolean) {
++        mainHandler.post {
++            if (!destroyed) {
++                onInputGrabChanged(active)
++            }
++        }
++    }
++
+     private fun handleTouchEvent(event: MotionEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L) return false
+@@ -277,7 +585,7 @@ class LocalLinuxHwcClient(
+         val vh = surfaceView.height
+         if (vw <= 0 || vh <= 0) return false
+ 
+-        val isGrabbedDesktop = surfaceView.shortcutLockActive && !inPictureInPicture
++        val isGrabbedDesktop = isNativeInputGrabActive() && !inPictureInPicture
+         val isMouseOrTouchpad = isPointerOrMouseToolEvent(event)
+         if (isGrabbedDesktop && isMouseOrTouchpad) {
+             // Hardware mouse/touchpad is owned by sheng-input-mux (EVIOCGRAB); do not duplicate.
+@@ -288,20 +596,58 @@ class LocalLinuxHwcClient(
+             val xNorm = (event.x / vw.toFloat()).coerceIn(0f, 1f)
+             val yNorm = (event.y / vh.toFloat()).coerceIn(0f, 1f)
+             if (isMouseOrTouchpad) {
+-                nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
+-                emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), xNorm, yNorm)
++                when (event.actionMasked) {
++                    MotionEvent.ACTION_DOWN -> {
++                        if (!surfaceView.hasFocus()) {
++                            surfaceView.requestFocus()
++                        }
++                        val mask = mapMouseButtons(event.buttonState)
++                        val effective = if (mask == 0) BIT_LEFT else mask
++                        synchronized(inputStateLock) { syntheticTouchpadLeft = (mask == 0) }
++                        nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                        emitMouseButtonDiff(h, effective, xNorm, yNorm)
++                    }
++                    MotionEvent.ACTION_MOVE -> {
++                        nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                        val mask = mapMouseButtons(event.buttonState)
++                        val effective =
++                            synchronized(inputStateLock) {
++                                if (syntheticTouchpadLeft) mask or BIT_LEFT else mask
++                            }
++                        emitMouseButtonDiff(h, effective, xNorm, yNorm)
++                    }
++                    MotionEvent.ACTION_UP -> {
++                        synchronized(inputStateLock) { syntheticTouchpadLeft = false }
++                        nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                        emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), xNorm, yNorm)
++                    }
++                    MotionEvent.ACTION_CANCEL -> {
++                        synchronized(inputStateLock) { syntheticTouchpadLeft = false }
++                        emitMouseButtonDiff(h, 0, xNorm, yNorm)
++                    }
++                    else -> {
++                        nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                        emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), xNorm, yNorm)
++                    }
++                }
+             } else {
+                 when (event.actionMasked) {
+                     MotionEvent.ACTION_DOWN -> {
++                        if (!surfaceView.hasFocus()) {
++                            surfaceView.requestFocus()
++                        }
+                         nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
+-                        nativeSendUnlockedKeyMouse(h, KIND_BTN, BTN_LEFT, 1, xNorm, yNorm, 0f, 0f)
++                        emitMouseButtonDiff(h, BIT_LEFT, xNorm, yNorm)
+                     }
+                     MotionEvent.ACTION_MOVE -> {
+                         nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
+                     }
+-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                    MotionEvent.ACTION_UP -> {
+                         nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
+-                        nativeSendUnlockedKeyMouse(h, KIND_BTN, BTN_LEFT, 0, xNorm, yNorm, 0f, 0f)
++                        emitMouseButtonDiff(h, 0, xNorm, yNorm)
++                    }
++                    MotionEvent.ACTION_CANCEL -> {
++                        emitMouseButtonDiff(h, 0, xNorm, yNorm)
+                     }
+                 }
+             }
+@@ -357,7 +703,7 @@ class LocalLinuxHwcClient(
+     private fun handleHoverEvent(event: MotionEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L || !isPointerMotionSource(event)) return false
+-        if (surfaceView.shortcutLockActive && !inPictureInPicture) return true
++        if (isNativeInputGrabActive() && !inPictureInPicture) return true
+         val vw = surfaceView.width
+         val vh = surfaceView.height
+         if (vw <= 0 || vh <= 0) return false
+@@ -370,7 +716,7 @@ class LocalLinuxHwcClient(
+     private fun handleGenericMotionEvent(event: MotionEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L || !isPointerMotionSource(event)) return false
+-        if (surfaceView.shortcutLockActive && !inPictureInPicture) return true
++        if (isNativeInputGrabActive() && !inPictureInPicture) return true
+         val vw = surfaceView.width
+         val vh = surfaceView.height
+         if (vw <= 0 || vh <= 0) return false
+@@ -378,20 +724,34 @@ class LocalLinuxHwcClient(
+         val yNorm = (event.y / vh.toFloat()).coerceIn(0f, 1f)
+ 
+         when (event.actionMasked) {
+-            MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE -> {
++            MotionEvent.ACTION_HOVER_ENTER,
++            MotionEvent.ACTION_HOVER_MOVE,
++            MotionEvent.ACTION_HOVER_EXIT,
++            MotionEvent.ACTION_MOVE -> {
+                 nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
+                 return true
+             }
+             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+-                val linuxBtn = androidButtonToLinux(event.actionButton)
+-                val pressed = if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) 1 else 0
+-                if (linuxBtn > 0) {
+-                    nativeSendUnlockedKeyMouse(h, KIND_BTN, linuxBtn, pressed, xNorm, yNorm, 0f, 0f)
++                if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS && !surfaceView.hasFocus()) {
++                    surfaceView.requestFocus()
+                 }
+-                emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), xNorm, yNorm)
++                nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
++                var targetMask = mapMouseButtons(event.buttonState)
++                val actionBit = androidButtonToBit(event.actionButton)
++                if (actionBit != 0) {
++                    targetMask =
++                        if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
++                            targetMask or actionBit
++                        } else {
++                            targetMask and actionBit.inv()
++                        }
++                }
++                synchronized(inputStateLock) { syntheticTouchpadLeft = false }
++                emitMouseButtonDiff(h, targetMask, xNorm, yNorm)
+                 return true
+             }
+             MotionEvent.ACTION_SCROLL -> {
++                nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
+                 val axisV = -event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 15f
+                 val axisH = event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 15f
+                 nativeSendUnlockedKeyMouse(h, KIND_SCROLL, 0, 0, xNorm, yNorm, axisV, axisH)
+@@ -404,7 +764,67 @@ class LocalLinuxHwcClient(
+     private fun handleCapturedPointerEvent(event: MotionEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L) return false
+-        if (surfaceView.shortcutLockActive && !inPictureInPicture) return true
++        if (isNativeInputGrabActive() && !inPictureInPicture) return true
++
++        val isTouchpad = event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
++        if (isTouchpad) {
++            when (event.actionMasked) {
++                MotionEvent.ACTION_DOWN -> {
++                    synchronized(inputStateLock) {
++                        lastCapturedTouchpadX = event.x
++                        lastCapturedTouchpadY = event.y
++                        hasCapturedTouchpadPos = true
++                    }
++                    emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), 0f, 0f)
++                    return true
++                }
++                MotionEvent.ACTION_MOVE -> {
++                    var dx = 0f
++                    var dy = 0f
++                    synchronized(inputStateLock) {
++                        if (hasCapturedTouchpadPos) {
++                            dx = (event.x - lastCapturedTouchpadX) * 0.5f
++                            dy = (event.y - lastCapturedTouchpadY) * 0.5f
++                        }
++                        lastCapturedTouchpadX = event.x
++                        lastCapturedTouchpadY = event.y
++                        hasCapturedTouchpadPos = true
++                    }
++                    if (dx != 0f || dy != 0f) {
++                        nativeSendUnlockedKeyMouse(h, KIND_REL_MOTION, 0, 0, dx, dy, 0f, 0f)
++                    }
++                    emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), 0f, 0f)
++                    return true
++                }
++                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                    synchronized(inputStateLock) { hasCapturedTouchpadPos = false }
++                    val target =
++                        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
++                            0
++                        } else {
++                            mapMouseButtons(event.buttonState)
++                        }
++                    emitMouseButtonDiff(h, target, 0f, 0f)
++                    return true
++                }
++                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
++                    var targetMask = mapMouseButtons(event.buttonState)
++                    val actionBit = androidButtonToBit(event.actionButton)
++                    if (actionBit != 0) {
++                        targetMask =
++                            if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
++                                targetMask or actionBit
++                            } else {
++                                targetMask and actionBit.inv()
++                            }
++                    }
++                    emitMouseButtonDiff(h, targetMask, 0f, 0f)
++                    return true
++                }
++            }
++            return false
++        }
++
+         val dx = event.x
+         val dy = event.y
+         when (event.actionMasked) {
+@@ -421,7 +841,26 @@ class LocalLinuxHwcClient(
+                 if (dx != 0f || dy != 0f) {
+                     nativeSendUnlockedKeyMouse(h, KIND_REL_MOTION, 0, 0, dx, dy, 0f, 0f)
+                 }
+-                emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), 0f, 0f)
++                var targetMask = mapMouseButtons(event.buttonState)
++                if (
++                    event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
++                        event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
++                ) {
++                    val actionBit = androidButtonToBit(event.actionButton)
++                    if (actionBit != 0) {
++                        targetMask =
++                            if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
++                                targetMask or actionBit
++                            } else {
++                                targetMask and actionBit.inv()
++                            }
++                    }
++                }
++                emitMouseButtonDiff(h, targetMask, 0f, 0f)
++                return true
++            }
++            MotionEvent.ACTION_CANCEL -> {
++                emitMouseButtonDiff(h, 0, 0f, 0f)
+                 return true
+             }
+             MotionEvent.ACTION_SCROLL -> {
+@@ -435,8 +874,12 @@ class LocalLinuxHwcClient(
+     }
+ 
+     private fun emitMouseButtonDiff(h: Long, newMask: Int, xNorm: Float, yNorm: Float) {
+-        val diff = newMask xor lastMouseButtons
+-        if (diff == 0) return
++        val diff: Int
++        synchronized(inputStateLock) {
++            diff = newMask xor lastMouseButtons
++            if (diff == 0) return
++            lastMouseButtons = newMask
++        }
+         val mappings =
+             arrayOf(
+                 BIT_LEFT to BTN_LEFT,
+@@ -451,7 +894,6 @@ class LocalLinuxHwcClient(
+                 nativeSendUnlockedKeyMouse(h, KIND_BTN, linuxBtn, pressed, xNorm, yNorm, 0f, 0f)
+             }
+         }
+-        lastMouseButtons = newMask
+     }
+ 
+     private fun mapMouseButtons(buttonState: Int): Int {
+@@ -464,13 +906,13 @@ class LocalLinuxHwcClient(
+         return mask
+     }
+ 
+-    private fun androidButtonToLinux(actionButton: Int): Int =
++    private fun androidButtonToBit(actionButton: Int): Int =
+         when (actionButton) {
+-            MotionEvent.BUTTON_PRIMARY -> BTN_LEFT
+-            MotionEvent.BUTTON_SECONDARY -> BTN_RIGHT
+-            MotionEvent.BUTTON_TERTIARY -> BTN_MIDDLE
+-            MotionEvent.BUTTON_BACK -> BTN_SIDE
+-            MotionEvent.BUTTON_FORWARD -> BTN_EXTRA
++            MotionEvent.BUTTON_PRIMARY -> BIT_LEFT
++            MotionEvent.BUTTON_SECONDARY -> BIT_RIGHT
++            MotionEvent.BUTTON_TERTIARY -> BIT_MIDDLE
++            MotionEvent.BUTTON_BACK -> BIT_SIDE
++            MotionEvent.BUTTON_FORWARD -> BIT_EXTRA
+             else -> 0
+         }
+ 
+@@ -666,6 +1108,11 @@ class LocalLinuxHwcClient(
+         private const val TAG = "LocalLinuxHwcClient"
+         const val DEFAULT_WIDTH = 3048
+         const val DEFAULT_HEIGHT = 2032
++        private const val MIN_DESKTOP_WIDTH = 320
++        private const val MIN_DESKTOP_HEIGHT = 200
++        private const val MAX_DESKTOP_WIDTH = 4096
++        private const val MAX_DESKTOP_HEIGHT = 4096
++        private const val DISPLAY_RESIZE_DEBOUNCE_MS = 250L
+ 
+         const val HOTKEY_OS_SWITCH_TO_ANDROID = 1
+         const val HOTKEY_TOGGLE_KEY_LOCK = 2
+@@ -806,8 +1253,25 @@ class LocalLinuxHwcClient(
+             callbackObj: LocalLinuxHwcClient,
+             displaySockPath: String,
+             inputSockPath: String,
++            width: Int,
++            height: Int,
++            refreshMhz: Int,
++            scaleX1000: Int,
++            allowFpsVote: Boolean,
+         ): Long
+ 
++        @JvmStatic
++        private external fun nativeConfigureDisplay(
++            handle: Long,
++            width: Int,
++            height: Int,
++            refreshMhz: Int,
++            scaleX1000: Int,
++            allowFpsVote: Boolean,
++        )
++
++        @JvmStatic private external fun nativeIsInputGrabActive(handle: Long): Boolean
++
+         @JvmStatic private external fun nativeStart(handle: Long)
+ 
+         @JvmStatic private external fun nativeStop(handle: Long)
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+index 320e685..e78079d 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+@@ -15,10 +15,12 @@
+  */
+ package com.android.virtualization.terminal
+ 
++import android.app.ActivityOptions
+ import android.app.AlertDialog
+ import android.app.ForegroundServiceStartNotAllowedException
+ import android.app.Notification
+ import android.app.PendingIntent
++import android.app.WindowConfiguration
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+@@ -38,6 +40,7 @@ import android.os.SystemProperties
+ import android.provider.Settings
+ import android.util.DisplayMetrics
+ import android.util.Log
++import android.view.Display
+ import android.view.KeyCharacterMap
+ import android.view.KeyEvent
+ import android.view.View
+@@ -238,7 +241,27 @@ public class MainActivity :
+                         intent.flags or
+                             Intent.FLAG_ACTIVITY_NEW_TASK or
+                             Intent.FLAG_ACTIVITY_SINGLE_TOP
+-                    this.startActivity(intent)
++                    val currentDisplayId = display?.displayId ?: Display.DEFAULT_DISPLAY
++                    val options =
++                        ActivityOptions.makeBasic()
++                            .setLaunchDisplayId(currentDisplayId)
++                            .apply {
++                                setLaunchWindowingMode(
++                                    WindowConfiguration.WINDOWING_MODE_FULLSCREEN
++                                )
++                            }
++                    try {
++                        this.startActivity(intent, options.toBundle())
++                    } catch (e: SecurityException) {
++                        Log.w(
++                            TAG,
++                            "Fullscreen launch option rejected on display $currentDisplayId, retrying",
++                            e,
++                        )
++                        val fallback =
++                            ActivityOptions.makeBasic().setLaunchDisplayId(currentDisplayId)
++                        this.startActivity(intent, fallback.toBundle())
++                    }
+                 }
+             }
+         }
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabFragment.kt b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabFragment.kt
+index 720ea84..19c95fc 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabFragment.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabFragment.kt
+@@ -54,6 +54,9 @@ class TerminalTabFragment() : Fragment() {
+     private val ttydTimeoutRunnable =
+         object : Runnable {
+             override fun run() {
++                if (!isAdded || !isResumed) {
++                    return
++                }
+                 Log.e(TAG, "ttyd timeout")
+                 // Let unhandled exception handler to handle this
+                 throw Exception("ttyd timeout")
+@@ -88,35 +91,49 @@ class TerminalTabFragment() : Fragment() {
+ 
+     override fun onSaveInstanceState(outState: Bundle) {
+         super.onSaveInstanceState(outState)
+-        terminalView.saveState(outState)
++        if (::terminalView.isInitialized) {
++            terminalView.saveState(outState)
++        }
+     }
+ 
+     override fun onResume() {
+         super.onResume()
+         updateFocus()
+ 
+-        if (ttydStatus != TTYD_STATUS_UNAVAILABLE && ttydStatus != TTYD_STATUS_LOADED) {
+-            terminalView.getHandler().postDelayed(ttydTimeoutRunnable, TTYD_TIMEOUT_MS)
++        if (
++            ::terminalView.isInitialized &&
++                ttydStatus != TTYD_STATUS_UNAVAILABLE &&
++                ttydStatus != TTYD_STATUS_LOADED
++        ) {
++            terminalView.handler?.postDelayed(ttydTimeoutRunnable, TTYD_TIMEOUT_MS)
+         }
+     }
+ 
+     override fun onPause() {
+         super.onPause()
+ 
+-        terminalView.getHandler().removeCallbacks(ttydTimeoutRunnable)
++        if (::terminalView.isInitialized) {
++            terminalView.handler?.removeCallbacks(ttydTimeoutRunnable)
++        }
+     }
+ 
+     override fun onDestroy() {
+-        terminalView.terminalClose()
++        if (::terminalView.isInitialized) {
++            terminalView.handler?.removeCallbacks(ttydTimeoutRunnable)
++            terminalView.terminalClose()
++        }
+         terminalViewModel.terminalTabFragments.remove(this)
+         super.onDestroy()
+     }
+ 
+     @MainThread
+     public fun loadUrl(url: String) {
++        if (!::terminalView.isInitialized) {
++            return
++        }
+         Log.d(TAG, "loading $url")
+         if (isResumed()) {
+-            terminalView.getHandler().postDelayed(ttydTimeoutRunnable, TTYD_TIMEOUT_MS)
++            terminalView.handler?.postDelayed(ttydTimeoutRunnable, TTYD_TIMEOUT_MS)
+         }
+         ttydStatus = TTYD_STATUS_STARTED
+         terminalView.loadUrl(url)
+@@ -232,7 +249,10 @@ class TerminalTabFragment() : Fragment() {
+                     override fun onComplete(completedRequestId: Long) {
+                         if (completedRequestId == requestId) {
+                             ttydStatus = TTYD_STATUS_LOADED
+-                            view.getHandler().removeCallbacks(ttydTimeoutRunnable)
++                            view.handler?.removeCallbacks(ttydTimeoutRunnable)
++                            if (!isAdded || view.windowToken == null || !::terminalView.isInitialized) {
++                                return
++                            }
+ 
+                             bootProgressView.visibility = View.GONE
+                             terminalView.visibility = View.VISIBLE
+@@ -285,6 +305,9 @@ class TerminalTabFragment() : Fragment() {
+         if (::terminalView.isInitialized) terminalView else null
+ 
+     private fun updateFocus() {
++        if (!::terminalView.isInitialized) {
++            return
++        }
+         if (terminalViewModel.selectedTabViewId == id) {
+             terminalView.requestFocus()
+             terminalView.focusTerminal()
+diff --git a/android/TerminalApp/jni/linux_hwc_jni.cpp b/android/TerminalApp/jni/linux_hwc_jni.cpp
+index 1d5484f..4bae569 100644
+--- a/android/TerminalApp/jni/linux_hwc_jni.cpp
++++ b/android/TerminalApp/jni/linux_hwc_jni.cpp
+@@ -44,12 +44,16 @@
+ namespace {
+ 
+ constexpr uint32_t kShwcMagic = 0x53485743u;  // 'SHWC'
+-constexpr uint32_t kWidth = 3048;
+-constexpr uint32_t kHeight = 2032;
++constexpr uint32_t kDefaultWidth = 3048;
++constexpr uint32_t kDefaultHeight = 2032;
+ constexpr uint32_t kSlotCount = 3;
+-constexpr uint32_t kRefreshMhz = 144000;
+-constexpr uint32_t kScaleX1000 = 1333;
++constexpr uint32_t kDefaultRefreshMhz = 144000;
++constexpr uint32_t kDefaultScaleX1000 = 2000;
+ constexpr uint64_t kDefaultPeriodNs = 6944444ULL;
++constexpr uint32_t kMinSurfaceWidth = 320;
++constexpr uint32_t kMinSurfaceHeight = 200;
++constexpr uint32_t kMaxSurfaceWidth = 4096;
++constexpr uint32_t kMaxSurfaceHeight = 4096;
+ 
+ constexpr uint32_t kDrmFormatXbgr8888 = 0x34324258u;
+ constexpr uint32_t kDrmFormatAbgr8888 = 0x34324241u;
+@@ -378,6 +382,42 @@ private:
+     bool attached_ = false;
+ };
+ 
++struct DisplayConfig {
++    uint32_t width = kDefaultWidth;
++    uint32_t height = kDefaultHeight;
++    uint32_t refresh_mhz = kDefaultRefreshMhz;
++    uint32_t scale_x1000 = kDefaultScaleX1000;
++    bool allow_fps_vote = true;
++
++    bool SwapchainMatches(const DisplayConfig& o) const {
++        return width == o.width && height == o.height && refresh_mhz == o.refresh_mhz &&
++               scale_x1000 == o.scale_x1000;
++    }
++};
++
++DisplayConfig NormalizeDisplayConfig(int32_t width, int32_t height, int32_t refresh_mhz,
++                                     int32_t scale_x1000, bool allow_fps_vote) {
++    DisplayConfig cfg{};
++    uint32_t w = width > 0 ? static_cast<uint32_t>(width) : kDefaultWidth;
++    uint32_t h = height > 0 ? static_cast<uint32_t>(height) : kDefaultHeight;
++    w = std::clamp(w, kMinSurfaceWidth, kMaxSurfaceWidth);
++    h = std::clamp(h, kMinSurfaceHeight, kMaxSurfaceHeight);
++    w &= ~1u;
++    h &= ~1u;
++    if (w < kMinSurfaceWidth) w = kMinSurfaceWidth;
++    if (h < kMinSurfaceHeight) h = kMinSurfaceHeight;
++    cfg.width = w;
++    cfg.height = h;
++    cfg.refresh_mhz = (refresh_mhz >= 24000 && refresh_mhz <= 240000)
++                              ? static_cast<uint32_t>(refresh_mhz)
++                              : kDefaultRefreshMhz;
++    cfg.scale_x1000 = (scale_x1000 >= 500 && scale_x1000 <= 4000)
++                              ? static_cast<uint32_t>(scale_x1000)
++                              : kDefaultScaleX1000;
++    cfg.allow_fps_vote = allow_fps_vote;
++    return cfg;
++}
++
+ struct SwapchainSlot {
+     AHardwareBuffer* ahb = nullptr;
+     int dmabuf_fd = -1;
+@@ -386,14 +426,36 @@ struct SwapchainSlot {
+     uint64_t drm_modifier = 0;
+ };
+ 
++struct Swapchain {
++    uint32_t width = kDefaultWidth;
++    uint32_t height = kDefaultHeight;
++    uint32_t refresh_mhz = kDefaultRefreshMhz;
++    uint32_t scale_x1000 = kDefaultScaleX1000;
++    uint32_t drm_format = kDrmFormatXbgr8888;
++    SwapchainSlot slots[kSlotCount];
++
++    ~Swapchain() {
++        for (uint32_t i = 0; i < kSlotCount; ++i) {
++            if (slots[i].ahb) {
++                AHardwareBuffer_release(slots[i].ahb);
++                slots[i].ahb = nullptr;
++            }
++            slots[i].dmabuf_fd = -1;
++        }
++    }
++};
++
+ struct SurfaceControlHolder {
+     ANativeWindow* anw = nullptr;
+     ASurfaceControl* sc = nullptr;
+-    int32_t dst_w = kWidth;
+-    int32_t dst_h = kHeight;
++    int32_t dst_w = static_cast<int32_t>(kDefaultWidth);
++    int32_t dst_h = static_cast<int32_t>(kDefaultHeight);
+     int32_t active_slot = -1;
+-    bool voted_144 = false;
++    std::shared_ptr<Swapchain> active_swapchain;
++    float voted_fps = 0.0f;
+     bool static_props_applied = false;
++    int32_t applied_src_w = -1;
++    int32_t applied_src_h = -1;
+     int32_t applied_dst_w = -1;
+     int32_t applied_dst_h = -1;
+ 
+@@ -414,6 +476,7 @@ class HwcClient;
+ struct OnCompleteCtx {
+     std::weak_ptr<HwcClient> client;
+     std::shared_ptr<SurfaceControlHolder> sc_holder;
++    std::shared_ptr<Swapchain> retained_swapchain;
+     uint64_t session_id = 0;
+     int32_t released_slot = -1;
+ };
+@@ -422,18 +485,23 @@ class HwcClient : public std::enable_shared_from_this<HwcClient> {
+ public:
+     HwcClient(JavaVM* jvm, jobject callback_global_ref, jmethodID on_clip_mid,
+               jmethodID on_hotkey_mid, jmethodID on_display_connected_mid,
+-              std::string display_sock_path, std::string input_sock_path)
++              jmethodID on_input_grab_changed_mid, std::string display_sock_path,
++              std::string input_sock_path, const DisplayConfig& initial_cfg)
+         : jvm_(jvm),
+           callback_ref_(callback_global_ref),
+           on_clip_mid_(on_clip_mid),
+           on_hotkey_mid_(on_hotkey_mid),
+           on_display_connected_mid_(on_display_connected_mid),
++          on_input_grab_changed_mid_(on_input_grab_changed_mid),
+           display_sock_path_(std::move(display_sock_path)),
+-          input_sock_path_(std::move(input_sock_path)) {}
++          input_sock_path_(std::move(input_sock_path)),
++          desired_cfg_(initial_cfg),
++          allow_fps_vote_(initial_cfg.allow_fps_vote),
++          target_refresh_mhz_(initial_cfg.refresh_mhz) {}
+ 
+     ~HwcClient() {
+         Stop();
+-        ReleaseSwapchain();
++        active_swapchain_.reset();
+         if (!wake_sock_path_.empty()) {
+             unlink(wake_sock_path_.c_str());
+         }
+@@ -474,8 +542,11 @@ public:
+         }
+         memset(mapped, 0, kVsyncShmSize);
+         vsync_shm_ = new (mapped) ShwcVsyncShm();
++        const uint32_t init_mhz = target_refresh_mhz_.load(std::memory_order_acquire);
++        const uint64_t init_period =
++                init_mhz > 0 ? (1000000000000ULL / init_mhz) : kDefaultPeriodNs;
+         vsync_shm_->frame_time_ns.store(MonotonicNowNs(), std::memory_order_relaxed);
+-        vsync_shm_->period_ns.store(kDefaultPeriodNs, std::memory_order_relaxed);
++        vsync_shm_->period_ns.store(init_period, std::memory_order_relaxed);
+         vsync_shm_->seq.store(0, std::memory_order_relaxed);
+         vsync_shm_->display_visible.store(0, std::memory_order_release);
+ 
+@@ -485,9 +556,6 @@ public:
+             return false;
+         }
+ 
+-        if (!AllocateSwapchain()) {
+-            return false;
+-        }
+         SetupWakeSocket();
+         return true;
+     }
+@@ -578,14 +646,82 @@ public:
+         if (input_thread_.joinable()) {
+             input_thread_.join();
+         }
++        input_connected_.store(false, std::memory_order_release);
++        SyncInputGrabNotification();
++    }
++
++    void ConfigureDisplay(int32_t width, int32_t height, int32_t refresh_mhz,
++                          int32_t scale_x1000, bool allow_fps_vote) {
++        DisplayConfig next = NormalizeDisplayConfig(width, height, refresh_mhz, scale_x1000,
++                                                    allow_fps_vote);
++        bool swapchain_changed = false;
++        bool vote_policy_changed = false;
++        {
++            std::lock_guard<std::mutex> lk(config_mutex_);
++            swapchain_changed = !desired_cfg_.SwapchainMatches(next);
++            vote_policy_changed = (desired_cfg_.allow_fps_vote != next.allow_fps_vote) ||
++                                  (desired_cfg_.refresh_mhz != next.refresh_mhz);
++            desired_cfg_ = next;
++            if (swapchain_changed) {
++                config_gen_.fetch_add(1, std::memory_order_acq_rel);
++            }
++        }
++        allow_fps_vote_.store(next.allow_fps_vote, std::memory_order_release);
++        target_refresh_mhz_.store(next.refresh_mhz, std::memory_order_release);
++
++        if (vsync_shm_ && next.refresh_mhz > 0) {
++            vsync_shm_->period_ns.store(1000000000000ULL / next.refresh_mhz,
++                                        std::memory_order_release);
++        }
++
++        if (vote_policy_changed) {
++            std::shared_ptr<SurfaceControlHolder> holder;
++            float target_vote = 0.0f;
++            bool need_apply = false;
++            {
++                std::lock_guard<std::mutex> lk(surface_mutex_);
++                if (sc_holder_ && sc_holder_->sc) {
++                    const float desired = visible_.load(std::memory_order_acquire)
++                                                  ? GetActiveVoteFps()
++                                                  : 0.0f;
++                    if (sc_holder_->voted_fps != desired) {
++                        sc_holder_->voted_fps = desired;
++                        holder = sc_holder_;
++                        target_vote = desired;
++                        need_apply = true;
++                    }
++                }
++            }
++            if (need_apply && holder) {
++                ApplySurfaceFrameRateVote(holder, target_vote);
++            }
++        }
++
++        if (swapchain_changed) {
++            ALOGI("Display config updated: %ux%u @ %umHz scale=%u/1000 fps_vote=%d",
++                  next.width, next.height, next.refresh_mhz, next.scale_x1000,
++                  next.allow_fps_vote ? 1 : 0);
++            immediate_reconnect_.store(true, std::memory_order_release);
++            std::lock_guard<std::mutex> lk(display_fd_mutex_);
++            if (display_fd_ >= 0) {
++                shutdown(display_fd_, SHUT_RDWR);
++            }
++        }
+     }
+ 
+     void SetSurface(JNIEnv* env, jobject surface_obj, int32_t width, int32_t height) {
+         std::shared_ptr<SurfaceControlHolder> old_holder;
++        std::shared_ptr<Swapchain> old_swapchain;
+         std::shared_ptr<SurfaceControlHolder> new_holder;
+         int32_t old_slot = -1;
+         uint64_t sid = current_session_id_.load(std::memory_order_acquire);
+ 
++        DisplayConfig fallback_cfg{};
++        {
++            std::lock_guard<std::mutex> lk(config_mutex_);
++            fallback_cfg = desired_cfg_;
++        }
++
+         if (surface_obj != nullptr) {
+             ANativeWindow* anw = ANativeWindow_fromSurface(env, surface_obj);
+             if (!anw) {
+@@ -604,8 +740,12 @@ public:
+             new_holder->sc = sc;
+             new_holder->dst_w = width > 0 ? width : ANativeWindow_getWidth(anw);
+             new_holder->dst_h = height > 0 ? height : ANativeWindow_getHeight(anw);
+-            if (new_holder->dst_w <= 0) new_holder->dst_w = kWidth;
+-            if (new_holder->dst_h <= 0) new_holder->dst_h = kHeight;
++            if (new_holder->dst_w <= 0) {
++                new_holder->dst_w = static_cast<int32_t>(fallback_cfg.width);
++            }
++            if (new_holder->dst_h <= 0) {
++                new_holder->dst_h = static_cast<int32_t>(fallback_cfg.height);
++            }
+         }
+ 
+         {
+@@ -614,6 +754,7 @@ public:
+             if (old_holder) {
+                 old_slot = old_holder->active_slot;
+                 old_holder->active_slot = -1;
++                old_swapchain = std::move(old_holder->active_swapchain);
+             }
+             sc_holder_ = new_holder;
+         }
+@@ -623,25 +764,31 @@ public:
+             ASurfaceTransaction_setVisibility(tx, old_holder->sc,
+                                               ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+             ASurfaceTransaction_reparent(tx, old_holder->sc, nullptr);
+-            if (old_slot >= 0) {
+-                auto* ctx = new OnCompleteCtx{weak_from_this(), old_holder, sid, old_slot};
++            if (old_slot >= 0 || old_swapchain) {
++                auto* ctx = new OnCompleteCtx{weak_from_this(), old_holder,
++                                              std::move(old_swapchain), sid, old_slot};
+                 ASurfaceTransaction_setOnComplete(tx, ctx, &HwcClient::OnTransactionComplete);
+             }
+             ASurfaceTransaction_apply(tx);
+             ASurfaceTransaction_delete(tx);
+         }
+ 
++        float apply_vote_fps = 0.0f;
+         bool apply_vote = false;
+         if (new_holder && new_holder->sc && visible_.load(std::memory_order_acquire)) {
+-            std::lock_guard<std::mutex> lk(surface_mutex_);
+-            if (sc_holder_ == new_holder && !new_holder->voted_144) {
+-                new_holder->voted_144 = true;
+-                apply_vote = true;
++            const float desired_vote = GetActiveVoteFps();
++            if (desired_vote > 0.0f) {
++                std::lock_guard<std::mutex> lk(surface_mutex_);
++                if (sc_holder_ == new_holder && new_holder->voted_fps != desired_vote) {
++                    new_holder->voted_fps = desired_vote;
++                    apply_vote_fps = desired_vote;
++                    apply_vote = true;
++                }
+             }
+         }
+         UpdateVsyncVisibilityLocked();
+         if (apply_vote) {
+-            ApplySurfaceFrameRateVote(new_holder, 144.0f);
++            ApplySurfaceFrameRateVote(new_holder, apply_vote_fps);
+         }
+         if (new_holder) {
+             WakeVsync();
+@@ -653,6 +800,7 @@ public:
+             return;
+         }
+         std::shared_ptr<SurfaceControlHolder> holder;
++        std::shared_ptr<Swapchain> sc;
+         {
+             std::lock_guard<std::mutex> lk(surface_mutex_);
+             if (!sc_holder_ || !sc_holder_->sc) {
+@@ -662,13 +810,14 @@ public:
+             sc_holder_->dst_h = height;
+             sc_holder_->applied_dst_w = -1;
+             sc_holder_->applied_dst_h = -1;
+-            if (sc_holder_->active_slot < 0) {
++            if (sc_holder_->active_slot < 0 || !sc_holder_->active_swapchain) {
+                 return;
+             }
+             holder = sc_holder_;
++            sc = sc_holder_->active_swapchain;
+         }
+         ASurfaceTransaction* tx = ASurfaceTransaction_create();
+-        ARect src{0, 0, static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)};
++        ARect src{0, 0, static_cast<int32_t>(sc->width), static_cast<int32_t>(sc->height)};
+         ARect dst{0, 0, width, height};
+         ASurfaceTransaction_setGeometry(tx, holder->sc, src, dst, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+         ASurfaceTransaction_apply(tx);
+@@ -692,22 +841,21 @@ public:
+         visible_.store(visible, std::memory_order_release);
+         std::shared_ptr<SurfaceControlHolder> holder;
+         float target_fps = 0.0f;
++        bool need_vote = false;
+         {
+             std::lock_guard<std::mutex> lk(surface_mutex_);
+             if (sc_holder_ && sc_holder_->sc) {
+-                if (visible && !sc_holder_->voted_144) {
+-                    sc_holder_->voted_144 = true;
++                const float desired = visible ? GetActiveVoteFps() : 0.0f;
++                if (sc_holder_->voted_fps != desired) {
++                    sc_holder_->voted_fps = desired;
+                     holder = sc_holder_;
+-                    target_fps = 144.0f;
+-                } else if (!visible && sc_holder_->voted_144) {
+-                    sc_holder_->voted_144 = false;
+-                    holder = sc_holder_;
+-                    target_fps = 0.0f;
++                    target_fps = desired;
++                    need_vote = true;
+                 }
+             }
+         }
+         UpdateVsyncVisibilityLocked();
+-        if (holder) {
++        if (need_vote && holder) {
+             ApplySurfaceFrameRateVote(holder, target_fps);
+         }
+         if (visible) {
+@@ -715,26 +863,32 @@ public:
+         }
+     }
+ 
+-    void EnsureFrameRateVote144() {
++    void EnsureFrameRateVote() {
+         if (!visible_.load(std::memory_order_acquire) ||
+             !display_connected_.load(std::memory_order_acquire)) {
+             return;
+         }
++        const float desired = GetActiveVoteFps();
++        if (desired <= 0.0f) {
++            return;
++        }
+         std::shared_ptr<SurfaceControlHolder> holder;
+         {
+             std::lock_guard<std::mutex> lk(surface_mutex_);
+-            if (sc_holder_ && sc_holder_->sc && !sc_holder_->voted_144) {
+-                sc_holder_->voted_144 = true;
++            if (sc_holder_ && sc_holder_->sc && sc_holder_->voted_fps != desired) {
++                sc_holder_->voted_fps = desired;
+                 holder = sc_holder_;
+             }
+         }
+-        ApplySurfaceFrameRateVote(holder, 144.0f);
++        if (holder) {
++            ApplySurfaceFrameRateVote(holder, desired);
++        }
+     }
+ 
+     void OnActivityWake(bool wake_looper) {
+         const uint64_t now = MonotonicNowNs();
+         last_activity_ns_.store(now, std::memory_order_release);
+-        EnsureFrameRateVote144();
++        EnsureFrameRateVote();
+         if (vsync_eventfd_ >= 0 && vsync_shm_ &&
+             vsync_shm_->display_visible.load(std::memory_order_acquire) != 0) {
+             vsync_shm_->frame_time_ns.store(now, std::memory_order_release);
+@@ -767,6 +921,12 @@ public:
+     void SetShortcutGrabEnabled(bool enabled) {
+         grab_enabled_.store(enabled ? 1 : 0, std::memory_order_release);
+         SendMuxGrabState();
++        SyncInputGrabNotification();
++    }
++
++    bool IsInputGrabActive() const {
++        return input_connected_.load(std::memory_order_acquire) &&
++               grab_enabled_.load(std::memory_order_acquire) != 0;
+     }
+ 
+     bool SendTouchEvent(uint32_t action, int32_t pointer_id, float x_norm, float y_norm,
+@@ -807,7 +967,15 @@ public:
+     }
+ 
+ private:
+-    bool AllocateSwapchain() {
++    float GetActiveVoteFps() const {
++        if (!allow_fps_vote_.load(std::memory_order_acquire)) {
++            return 0.0f;
++        }
++        const uint32_t mhz = target_refresh_mhz_.load(std::memory_order_acquire);
++        return mhz > 0 ? (static_cast<float>(mhz) / 1000.0f) : 144.0f;
++    }
++
++    std::shared_ptr<Swapchain> AllocateSwapchain(const DisplayConfig& cfg) {
+         char prop_buf[PROP_VALUE_MAX] = {};
+         int prop_len = __system_property_get("persist.sheng.hwc.linear", prop_buf);
+         bool force_linear = (prop_len > 0 && strcmp(prop_buf, "1") == 0);
+@@ -820,10 +988,16 @@ private:
+         uint32_t chosen_format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM;
+         uint64_t chosen_usage = force_linear ? base_usage : ubwc_usage;
+ 
++        auto sc = std::make_shared<Swapchain>();
++        sc->width = cfg.width;
++        sc->height = cfg.height;
++        sc->refresh_mhz = cfg.refresh_mhz;
++        sc->scale_x1000 = cfg.scale_x1000;
++
+         for (uint32_t i = 0; i < kSlotCount; ++i) {
+             AHardwareBuffer_Desc desc{};
+-            desc.width = kWidth;
+-            desc.height = kHeight;
++            desc.width = cfg.width;
++            desc.height = cfg.height;
+             desc.layers = 1;
+             desc.format = chosen_format;
+             desc.usage = chosen_usage;
+@@ -850,9 +1024,9 @@ private:
+                 }
+             }
+             if (rc != 0 || !ahb) {
+-                ALOGE("AHardwareBuffer_allocate slot %u failed rc=%d", i, rc);
+-                ReleaseSwapchain();
+-                return false;
++                ALOGE("AHardwareBuffer_allocate slot %u (%ux%u) failed rc=%d", i, cfg.width,
++                      cfg.height, rc);
++                return nullptr;
+             }
+ 
+             AHardwareBuffer_Desc actual{};
+@@ -861,8 +1035,7 @@ private:
+             if (!nh || nh->numFds < 1 || nh->data[0] < 0) {
+                 ALOGE("AHardwareBuffer slot %u missing valid native dmabuf handle", i);
+                 AHardwareBuffer_release(ahb);
+-                ReleaseSwapchain();
+-                return false;
++                return nullptr;
+             }
+ 
+             bool is_ubwc = false;
+@@ -881,34 +1054,24 @@ private:
+             uint32_t stride_bytes = actual.stride * 4u;
+             uint64_t drm_modifier = is_ubwc ? kDrmModQcomCompressed : kDrmModLinear;
+ 
+-            slots_[i].ahb = ahb;
+-            slots_[i].dmabuf_fd = nh->data[0];
+-            slots_[i].stride_bytes = stride_bytes;
+-            slots_[i].offset_bytes = 0;
+-            slots_[i].drm_modifier = drm_modifier;
++            sc->slots[i].ahb = ahb;
++            sc->slots[i].dmabuf_fd = nh->data[0];
++            sc->slots[i].stride_bytes = stride_bytes;
++            sc->slots[i].offset_bytes = 0;
++            sc->slots[i].drm_modifier = drm_modifier;
+ 
+-            ALOGI("Swapchain slot %u: %ux%u fmt=0x%x stride=%u (%uB) qtiW=%u flags=0x%x "
+-                  "ubwc=%d mod=0x%llx dmabuf_size=%lld",
+-                  i, actual.width, actual.height, actual.format, actual.stride, stride_bytes,
+-                  qti_aligned_w, qti_flags, is_ubwc ? 1 : 0,
++            ALOGI("Swapchain slot %u: %ux%u @ %umHz scale=%u fmt=0x%x stride=%u (%uB) qtiW=%u "
++                  "flags=0x%x ubwc=%d mod=0x%llx dmabuf_size=%lld",
++                  i, actual.width, actual.height, cfg.refresh_mhz, cfg.scale_x1000, actual.format,
++                  actual.stride, stride_bytes, qti_aligned_w, qti_flags, is_ubwc ? 1 : 0,
+                   static_cast<unsigned long long>(drm_modifier),
+                   static_cast<long long>(dmabuf_size));
+         }
+ 
+-        swapchain_drm_format_ = (chosen_format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM)
+-                                        ? kDrmFormatXbgr8888
+-                                        : kDrmFormatAbgr8888;
+-        return true;
+-    }
+-
+-    void ReleaseSwapchain() {
+-        for (uint32_t i = 0; i < kSlotCount; ++i) {
+-            if (slots_[i].ahb) {
+-                AHardwareBuffer_release(slots_[i].ahb);
+-                slots_[i].ahb = nullptr;
+-            }
+-            slots_[i].dmabuf_fd = -1;
+-        }
++        sc->drm_format = (chosen_format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM)
++                                 ? kDrmFormatXbgr8888
++                                 : kDrmFormatAbgr8888;
++        return sc;
+     }
+ 
+     void UpdateVsyncVisibilityLocked() {
+@@ -947,22 +1110,22 @@ private:
+         return SendAllMsg(display_fd_, &hdr, sizeof(hdr), payload, payload_len, fds, fd_count);
+     }
+ 
+-    bool SendSwapchainInit(int fd) {
++    bool SendSwapchainInit(int fd, const Swapchain& sc) {
+         ShwcSwapchainInit init{};
+-        init.width = kWidth;
+-        init.height = kHeight;
+-        init.drm_format = swapchain_drm_format_;
++        init.width = sc.width;
++        init.height = sc.height;
++        init.drm_format = sc.drm_format;
+         init.slot_count = kSlotCount;
+-        init.refresh_mhz = kRefreshMhz;
+-        init.scale_x1000 = kScaleX1000;
++        init.refresh_mhz = sc.refresh_mhz;
++        init.scale_x1000 = sc.scale_x1000;
+         int fds[5] = {
+-                slots_[0].dmabuf_fd, slots_[1].dmabuf_fd, slots_[2].dmabuf_fd,
+-                vsync_shm_fd_,       vsync_eventfd_,
++                sc.slots[0].dmabuf_fd, sc.slots[1].dmabuf_fd, sc.slots[2].dmabuf_fd,
++                vsync_shm_fd_,         vsync_eventfd_,
+         };
+         for (uint32_t i = 0; i < kSlotCount; ++i) {
+-            init.slots[i].stride_bytes = slots_[i].stride_bytes;
+-            init.slots[i].offset_bytes = slots_[i].offset_bytes;
+-            init.slots[i].drm_modifier = slots_[i].drm_modifier;
++            init.slots[i].stride_bytes = sc.slots[i].stride_bytes;
++            init.slots[i].offset_bytes = sc.slots[i].offset_bytes;
++            init.slots[i].drm_modifier = sc.slots[i].drm_modifier;
+         }
+         ShwcMsgHeader hdr{
+                 .magic = kShwcMagic,
+@@ -1005,8 +1168,9 @@ private:
+         delete ctx;
+     }
+ 
+-    void HandlePresentFrame(uint64_t session_id, const ShwcPresentFrame& pkt, int render_fence_fd) {
+-        if (pkt.slot_index >= kSlotCount) {
++    void HandlePresentFrame(uint64_t session_id, const std::shared_ptr<Swapchain>& session_sc,
++                            const ShwcPresentFrame& pkt, int render_fence_fd) {
++        if (!session_sc || pkt.slot_index >= kSlotCount) {
+             ALOGE("Invalid slot_index %u in TYPE_PRESENT_FRAME", pkt.slot_index);
+             CloseFdSafe(&render_fence_fd);
+             return;
+@@ -1014,11 +1178,16 @@ private:
+ 
+         last_activity_ns_.store(MonotonicNowNs(), std::memory_order_release);
+ 
++        const int32_t src_w = static_cast<int32_t>(session_sc->width);
++        const int32_t src_h = static_cast<int32_t>(session_sc->height);
++
+         std::shared_ptr<SurfaceControlHolder> holder;
++        std::shared_ptr<Swapchain> prev_sc;
+         int32_t prev_slot = -1;
+-        int32_t dst_w = kWidth;
+-        int32_t dst_h = kHeight;
+-        bool need_vote_144 = false;
++        int32_t dst_w = src_w;
++        int32_t dst_h = src_h;
++        float desired_vote_fps = GetActiveVoteFps();
++        bool need_vote = false;
+         bool need_static_props = false;
+         bool need_geometry = false;
+         {
+@@ -1026,18 +1195,24 @@ private:
+             if (visible_.load(std::memory_order_acquire) && sc_holder_ && sc_holder_->sc) {
+                 holder = sc_holder_;
+                 prev_slot = holder->active_slot;
++                prev_sc = holder->active_swapchain;
+                 holder->active_slot = static_cast<int32_t>(pkt.slot_index);
++                holder->active_swapchain = session_sc;
+                 dst_w = holder->dst_w;
+                 dst_h = holder->dst_h;
+-                if (!holder->voted_144) {
+-                    holder->voted_144 = true;
+-                    need_vote_144 = true;
++                if (holder->voted_fps != desired_vote_fps) {
++                    holder->voted_fps = desired_vote_fps;
++                    need_vote = true;
+                 }
+                 need_static_props = !holder->static_props_applied;
+                 need_geometry = need_static_props ||
++                                holder->applied_src_w != src_w ||
++                                holder->applied_src_h != src_h ||
+                                 holder->applied_dst_w != dst_w ||
+                                 holder->applied_dst_h != dst_h;
+                 holder->static_props_applied = true;
++                holder->applied_src_w = src_w;
++                holder->applied_src_h = src_h;
+                 holder->applied_dst_w = dst_w;
+                 holder->applied_dst_h = dst_h;
+             }
+@@ -1058,19 +1233,20 @@ private:
+         }
+ 
+         if (need_geometry) {
+-            ARect src{0, 0, static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)};
++            ARect src{0, 0, src_w, src_h};
+             ARect dst{0, 0, dst_w, dst_h};
+             ASurfaceTransaction_setGeometry(tx, holder->sc, src, dst,
+                                             ANATIVEWINDOW_TRANSFORM_IDENTITY);
+         }
+-        ASurfaceTransaction_setBuffer(tx, holder->sc, slots_[pkt.slot_index].ahb, render_fence_fd);
++        ASurfaceTransaction_setBuffer(tx, holder->sc, session_sc->slots[pkt.slot_index].ahb,
++                                      render_fence_fd);
+         // ASurfaceTransaction_setBuffer takes ownership of render_fence_fd.
+ 
+         if (pkt.dmg_w > 0 && pkt.dmg_h > 0) {
+             int32_t l = std::max<int32_t>(0, pkt.dmg_x);
+             int32_t t = std::max<int32_t>(0, pkt.dmg_y);
+-            int32_t r = std::min<int32_t>(static_cast<int32_t>(kWidth), pkt.dmg_x + pkt.dmg_w);
+-            int32_t b = std::min<int32_t>(static_cast<int32_t>(kHeight), pkt.dmg_y + pkt.dmg_h);
++            int32_t r = std::min<int32_t>(src_w, pkt.dmg_x + pkt.dmg_w);
++            int32_t b = std::min<int32_t>(src_h, pkt.dmg_y + pkt.dmg_h);
+             if (r > l && b > t) {
+                 ARect dmg{l, t, r, b};
+                 ASurfaceTransaction_setDamageRegion(tx, holder->sc, &dmg, 1);
+@@ -1081,12 +1257,16 @@ private:
+             ASurfaceTransaction_setDamageRegion(tx, holder->sc, nullptr, 0);
+         }
+ 
+-        if (need_vote_144) {
+-            ASurfaceTransaction_setFrameRate(tx, holder->sc, 144.0f,
++        if (need_vote) {
++            ASurfaceTransaction_setFrameRate(tx, holder->sc, desired_vote_fps,
+                                              ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+         }
+ 
+-        auto* ctx = new OnCompleteCtx{weak_from_this(), holder, session_id, prev_slot};
++        // Only release prev_slot back to the current session if it came from the same swapchain.
++        const int32_t release_slot = (prev_sc == session_sc) ? prev_slot : -1;
++        std::shared_ptr<Swapchain> retained_sc = prev_sc ? std::move(prev_sc) : session_sc;
++        auto* ctx = new OnCompleteCtx{weak_from_this(), holder, std::move(retained_sc), session_id,
++                                      release_slot};
+         ASurfaceTransaction_setOnComplete(tx, ctx, &HwcClient::OnTransactionComplete);
+         ASurfaceTransaction_apply(tx);
+         ASurfaceTransaction_delete(tx);
+@@ -1115,12 +1295,14 @@ private:
+                 (recheck_now - recheck_act) < kFrameRateVoteDropNs) {
+                 return;
+             }
+-            if (sc_holder_ && sc_holder_->sc && sc_holder_->voted_144) {
+-                sc_holder_->voted_144 = false;
++            if (sc_holder_ && sc_holder_->sc && sc_holder_->voted_fps > 0.0f) {
++                sc_holder_->voted_fps = 0.0f;
+                 holder = sc_holder_;
+             }
+         }
+-        ApplySurfaceFrameRateVote(holder, 0.0f);
++        if (holder) {
++            ApplySurfaceFrameRateVote(holder, 0.0f);
++        }
+     }
+ 
+     void NotifyClipboardJava(const std::vector<uint8_t>& bytes) {
+@@ -1163,6 +1345,26 @@ private:
+         }
+     }
+ 
++    void NotifyInputGrabChangedJava(bool active) {
++        if (!jvm_ || !callback_ref_ || !on_input_grab_changed_mid_) return;
++        JniEnvScope scope(jvm_);
++        JNIEnv* env = scope.env();
++        if (!env) return;
++        env->CallVoidMethod(callback_ref_, on_input_grab_changed_mid_,
++                            active ? JNI_TRUE : JNI_FALSE);
++        if (env->ExceptionCheck()) {
++            env->ExceptionClear();
++        }
++    }
++
++    void SyncInputGrabNotification() {
++        std::lock_guard<std::mutex> lk(input_grab_notify_mutex_);
++        const bool active = IsInputGrabActive();
++        if (active != last_notified_input_grab_.exchange(active, std::memory_order_acq_rel)) {
++            NotifyInputGrabChangedJava(active);
++        }
++    }
++
+     bool WaitBackoff(int* backoff_ms, int min_ms, int max_ms, bool healthy_session) {
+         if (healthy_session) {
+             *backoff_ms = min_ms;
+@@ -1182,6 +1384,34 @@ private:
+         uint32_t fail_streak = 0;
+ 
+         while (running_.load(std::memory_order_acquire)) {
++            DisplayConfig cfg{};
++            uint64_t gen = 0;
++            {
++                std::lock_guard<std::mutex> lk(config_mutex_);
++                cfg = desired_cfg_;
++                gen = config_gen_.load(std::memory_order_acquire);
++            }
++            immediate_reconnect_.store(false, std::memory_order_release);
++
++            if (!active_swapchain_ || active_swapchain_->width != cfg.width ||
++                active_swapchain_->height != cfg.height ||
++                active_swapchain_->refresh_mhz != cfg.refresh_mhz ||
++                active_swapchain_->scale_x1000 != cfg.scale_x1000) {
++                auto next_sc = AllocateSwapchain(cfg);
++                if (!next_sc) {
++                    if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
++                        break;
++                    }
++                    continue;
++                }
++                active_swapchain_ = std::move(next_sc);
++            }
++            std::shared_ptr<Swapchain> session_sc = active_swapchain_;
++            if (vsync_shm_ && !cfg.allow_fps_vote && cfg.refresh_mhz > 0) {
++                vsync_shm_->period_ns.store(1000000000000ULL / cfg.refresh_mhz,
++                                            std::memory_order_release);
++            }
++
+             int fd = ConnectUnixSocket(display_sock_path_);
+             if (fd < 0) {
+                 if (!WaitBackoff(&backoff_ms, kMinBackoffMs, kMaxBackoffMs, false)) {
+@@ -1189,11 +1419,17 @@ private:
+                 }
+                 continue;
+             }
++            if (config_gen_.load(std::memory_order_acquire) != gen) {
++                close(fd);
++                backoff_ms = kMinBackoffMs;
++                continue;
++            }
+             if (fail_streak == 0 || (fail_streak % 10) == 0) {
+-                ALOGI("Connected to display.sock");
++                ALOGI("Connected to display.sock (%ux%u @ %umHz scale=%u)", session_sc->width,
++                      session_sc->height, session_sc->refresh_mhz, session_sc->scale_x1000);
+             }
+ 
+-            if (!SendSwapchainInit(fd)) {
++            if (!SendSwapchainInit(fd, *session_sc)) {
+                 if (fail_streak == 0 || (fail_streak % 10) == 0) {
+                     ALOGW("Failed sending TYPE_SWAPCHAIN_INIT: %s", strerror(errno));
+                 }
+@@ -1215,14 +1451,16 @@ private:
+             {
+                 std::lock_guard<std::mutex> lk(surface_mutex_);
+                 if (sc_holder_) {
++                    // Preserve active_swapchain so old buffer stays visible until first new frame.
+                     sc_holder_->active_slot = -1;
+-                    sc_holder_->voted_144 = false;
++                    sc_holder_->voted_fps = -1.0f;
+                 }
+             }
+             WakeVsync();
+             NotifyDisplayConnectedJava();
+ 
+-            while (running_.load(std::memory_order_acquire)) {
++            while (running_.load(std::memory_order_acquire) &&
++                   config_gen_.load(std::memory_order_acquire) == gen) {
+                 ShwcMsgHeader hdr{};
+                 std::vector<int> fds;
+                 if (!RecvExactWithFds(fd, quit_eventfd_, &hdr, sizeof(hdr), fds)) {
+@@ -1251,7 +1489,7 @@ private:
+                             if (fds[i] >= 0) close(fds[i]);
+                         }
+                     }
+-                    HandlePresentFrame(sid, pkt, fence_fd);
++                    HandlePresentFrame(sid, session_sc, pkt, fence_fd);
+                 } else if (hdr.type == kTypeClipboardNotify) {
+                     CloseFds(fds);
+                     NotifyClipboardJava(payload);
+@@ -1268,6 +1506,17 @@ private:
+                 }
+             }
+             close(fd);
++
++            const bool reconfig_reconnect =
++                    immediate_reconnect_.exchange(false, std::memory_order_acq_rel) ||
++                    (config_gen_.load(std::memory_order_acquire) != gen);
++            if (reconfig_reconnect && running_.load(std::memory_order_acquire)) {
++                ALOGI("Reconnecting display.sock immediately for updated display config");
++                fail_streak = 0;
++                backoff_ms = kMinBackoffMs;
++                continue;
++            }
++
+             const uint64_t elapsed_ns = MonotonicNowNs() - connected_ns;
+             const bool healthy = elapsed_ns >= kHealthySessionNs;
+             if (healthy) {
+@@ -1340,6 +1589,11 @@ private:
+                 std::lock_guard<std::mutex> lk(input_fd_mutex_);
+                 input_fd_ = fd;
+             }
++            input_connected_.store(true, std::memory_order_release);
++            if (grab_enabled_.load(std::memory_order_acquire) != init_ctrl.grab_enable) {
++                SendMuxGrabState();
++            }
++            SyncInputGrabNotification();
+ 
+             while (running_.load(std::memory_order_acquire)) {
+                 MuxHotkeyEvent ev{};
+@@ -1354,12 +1608,14 @@ private:
+                 }
+             }
+ 
++            input_connected_.store(false, std::memory_order_release);
+             {
+                 std::lock_guard<std::mutex> lk(input_fd_mutex_);
+                 if (input_fd_ == fd) {
+                     input_fd_ = -1;
+                 }
+             }
++            SyncInputGrabNotification();
+             close(fd);
+             const uint64_t elapsed_ns = MonotonicNowNs() - connected_ns;
+             const bool healthy = elapsed_ns >= kHealthySessionNs;
+@@ -1376,7 +1632,8 @@ private:
+ 
+     static void OnRefreshRateChanged(int64_t vsync_period_ns, void* data) {
+         auto* self = static_cast<HwcClient*>(data);
+-        if (self && self->vsync_shm_ && vsync_period_ns > 0) {
++        if (self && self->vsync_shm_ && vsync_period_ns > 0 &&
++            self->allow_fps_vote_.load(std::memory_order_acquire)) {
+             self->vsync_shm_->period_ns.store(static_cast<uint64_t>(vsync_period_ns),
+                                               std::memory_order_release);
+         }
+@@ -1457,7 +1714,7 @@ private:
+                 bool has_vote = false;
+                 {
+                     std::lock_guard<std::mutex> lk(surface_mutex_);
+-                    has_vote = (sc_holder_ && sc_holder_->sc && sc_holder_->voted_144);
++                    has_vote = (sc_holder_ && sc_holder_->sc && sc_holder_->voted_fps > 0.0f);
+                 }
+                 if (has_vote && idle_ns < kFrameRateVoteDropNs) {
+                     uint64_t rem_ms = (kFrameRateVoteDropNs - idle_ns) / 1000000ULL + 10ULL;
+@@ -1487,6 +1744,7 @@ private:
+     jmethodID on_clip_mid_ = nullptr;
+     jmethodID on_hotkey_mid_ = nullptr;
+     jmethodID on_display_connected_mid_ = nullptr;
++    jmethodID on_input_grab_changed_mid_ = nullptr;
+     std::string display_sock_path_;
+     std::string input_sock_path_;
+     std::string wake_sock_path_;
+@@ -1497,17 +1755,26 @@ private:
+     int wake_sock_fd_ = -1;
+     ShwcVsyncShm* vsync_shm_ = nullptr;
+ 
+-    SwapchainSlot slots_[kSlotCount];
+-    uint32_t swapchain_drm_format_ = kDrmFormatXbgr8888;
++    std::mutex config_mutex_;
++    DisplayConfig desired_cfg_{};
++    std::atomic<uint64_t> config_gen_{0};
++    std::atomic<bool> immediate_reconnect_{false};
++    std::atomic<bool> allow_fps_vote_{true};
++    std::atomic<uint32_t> target_refresh_mhz_{kDefaultRefreshMhz};
++    std::shared_ptr<Swapchain> active_swapchain_;
+ 
+     std::atomic<bool> running_{false};
+     std::atomic<bool> visible_{false};
+     std::atomic<bool> display_connected_{false};
++    std::atomic<bool> input_connected_{false};
+     std::atomic<bool> choreo_armed_{false};
+     std::atomic<uint8_t> grab_enabled_{0};
++    std::atomic<bool> last_notified_input_grab_{false};
+     std::atomic<uint64_t> last_activity_ns_{0};
+     std::atomic<uint64_t> current_session_id_{0};
+ 
++    std::mutex input_grab_notify_mutex_;
++
+     std::mutex surface_mutex_;
+     std::shared_ptr<SurfaceControlHolder> sc_holder_;
+ 
+@@ -1553,7 +1820,8 @@ extern "C" {
+ JNIEXPORT jlong JNICALL
+ Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeCreate(
+         JNIEnv* env, jobject /* clazz */, jobject callback_obj, jstring display_sock_path,
+-        jstring input_sock_path) {
++        jstring input_sock_path, jint width, jint height, jint refresh_mhz, jint scale_x1000,
++        jboolean allow_fps_vote) {
+     JavaVM* jvm = nullptr;
+     if (env->GetJavaVM(&jvm) != JNI_OK || !jvm || !callback_obj) {
+         return 0;
+@@ -1562,8 +1830,9 @@ Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeCreate(
+     jmethodID on_clip = env->GetMethodID(cls, "onNativeClipboardNotify", "([B)V");
+     jmethodID on_hotkey = env->GetMethodID(cls, "onNativeHotkey", "(I)V");
+     jmethodID on_disp_conn = env->GetMethodID(cls, "onNativeDisplayConnected", "()V");
++    jmethodID on_grab_changed = env->GetMethodID(cls, "onNativeInputGrabChanged", "(Z)V");
+     env->DeleteLocalRef(cls);
+-    if (!on_clip || !on_hotkey || !on_disp_conn) {
++    if (!on_clip || !on_hotkey || !on_disp_conn || !on_grab_changed) {
+         if (env->ExceptionCheck()) env->ExceptionClear();
+         return 0;
+     }
+@@ -1572,15 +1841,36 @@ Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeCreate(
+         return 0;
+     }
+ 
++    DisplayConfig init_cfg = NormalizeDisplayConfig(width, height, refresh_mhz, scale_x1000,
++                                                    allow_fps_vote == JNI_TRUE);
+     auto client = std::make_shared<HwcClient>(jvm, global_ref, on_clip, on_hotkey, on_disp_conn,
++                                              on_grab_changed,
+                                               JStringToStd(env, display_sock_path),
+-                                              JStringToStd(env, input_sock_path));
++                                              JStringToStd(env, input_sock_path), init_cfg);
+     if (!client->InitResources()) {
+         return 0;
+     }
+     return reinterpret_cast<jlong>(new HwcJniHandle{std::move(client)});
+ }
+ 
++JNIEXPORT void JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeConfigureDisplay(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle, jint width, jint height,
++        jint refresh_mhz, jint scale_x1000, jboolean allow_fps_vote) {
++    if (auto c = FromHandle(handle)) {
++        c->ConfigureDisplay(width, height, refresh_mhz, scale_x1000, allow_fps_vote == JNI_TRUE);
++    }
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeIsInputGrabActive(
++        JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
++    if (auto c = FromHandle(handle)) {
++        return c->IsInputGrabActive() ? JNI_TRUE : JNI_FALSE;
++    }
++    return JNI_FALSE;
++}
++
+ JNIEXPORT void JNICALL
+ Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeStart(
+         JNIEnv* /* env */, jobject /* clazz */, jlong handle) {
+diff --git a/android/TerminalApp/res/layout/activity_display.xml b/android/TerminalApp/res/layout/activity_display.xml
+index 078f8b8..63914cf 100644
+--- a/android/TerminalApp/res/layout/activity_display.xml
++++ b/android/TerminalApp/res/layout/activity_display.xml
+@@ -20,7 +20,6 @@
+     android:layout_width="match_parent"
+     android:layout_height="match_parent"
+     android:background="@android:color/black"
+-    android:fitsSystemWindows="true"
+     tools:context=".DisplayActivity">
+ 
+     <com.android.virtualization.terminal.DisplaySurfaceView
+@@ -31,7 +30,6 @@
+         app:layout_constraintBottom_toTopOf="@+id/display_flow"
+         app:layout_constraintStart_toStartOf="parent"
+         app:layout_constraintEnd_toEndOf="parent"
+-        app:layout_constraintVertical_chainStyle="packed"
+         android:focusable="true"
+         android:focusableInTouchMode="true"
+         android:focusedByDefault="true"

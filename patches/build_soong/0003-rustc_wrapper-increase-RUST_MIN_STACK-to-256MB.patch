@@ -1,0 +1,24 @@
+From be0e67a301baaf788802b84c468f21db7213fb5c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 08:28:26 +0800
+Subject: [PATCH 3/5] rustc_wrapper: increase RUST_MIN_STACK to 256MB
+
+Change-Id: I21773499402ddf218bcbfc575d19394f7cce49bd
+---
+ scripts/rustc_wrapper.sh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/scripts/rustc_wrapper.sh b/scripts/rustc_wrapper.sh
+index 9a62053..e8cca33 100644
+--- a/scripts/rustc_wrapper.sh
++++ b/scripts/rustc_wrapper.sh
+@@ -22,7 +22,7 @@
+ # The first argument should be the path to rustc/clippy
+ set -e
+ 
+-export RUST_MIN_STACK=${RUST_MIN_STACK:-33554432}
++export RUST_MIN_STACK=268435456
+ 
+ # Check if $SOONG_RUST_GEN_DIR is set, otherwise don't do anything.
+ if [ ! -z "${SOONG_RUST_GEN_DIR}" ]; then

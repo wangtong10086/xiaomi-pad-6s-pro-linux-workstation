@@ -1,0 +1,38 @@
+#!/bin/sh
+# Wrapper installed at /usr/local/bin/codex so ttyd (root) and KDE terminals
+# sanitize TMPDIR away from Android /data/local/tmp and invoke codex as droid.
+
+case ":${PATH:-}:" in
+    *:/usr/bin:*) ;;
+    *) PATH="/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}" ;;
+esac
+export PATH
+
+case "${TMPDIR:-}" in
+    ""|/data/*) TMPDIR="/tmp" ;;
+    *)
+        if [ ! -d "$TMPDIR" ]; then
+            TMPDIR="/tmp"
+        fi
+        ;;
+esac
+export TMPDIR
+
+DROID_CODEX="/home/droid/.codex/packages/standalone/current/bin/codex"
+
+if [ "$(/usr/bin/id -u)" -eq 0 ] && [ ! -f /root/.codex/auth.json ] && [ -x "$DROID_CODEX" ]; then
+    CUR_PWD="$(pwd -P 2>/dev/null || pwd 2>/dev/null || printf '%s' /home/droid)"
+    TARGET_CWD="/home/droid"
+    if [ -n "$CUR_PWD" ] && /usr/sbin/runuser -u droid -- /bin/sh -c 'cd "$1" 2>/dev/null' sh "$CUR_PWD"; then
+        TARGET_CWD="$CUR_PWD"
+    fi
+    exec /usr/sbin/runuser -u droid -- /bin/sh -c \
+        'TARGET="$1"; BIN="$2"; shift 2; cd "$TARGET" || cd /home/droid || exit 1; exec /usr/bin/env HOME=/home/droid USER=droid LOGNAME=droid SHELL=/usr/bin/zsh TMPDIR=/tmp PATH="/home/droid/.local/bin:/usr/local/bin:/usr/bin:/bin" "$BIN" "$@"' \
+        sh "$TARGET_CWD" "$DROID_CODEX" "$@"
+fi
+
+if [ -n "${HOME:-}" ] && [ -x "${HOME}/.codex/packages/standalone/current/bin/codex" ]; then
+    exec "${HOME}/.codex/packages/standalone/current/bin/codex" "$@"
+fi
+
+exec "$DROID_CODEX" "$@"

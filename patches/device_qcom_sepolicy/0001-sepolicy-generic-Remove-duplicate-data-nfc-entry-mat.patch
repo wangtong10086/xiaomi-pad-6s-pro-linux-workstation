@@ -1,0 +1,23 @@
+From b5227e72076118d5eee4701064dae4a823edfa9f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 13:27:56 +0800
+Subject: [PATCH] sepolicy: generic: Remove duplicate /data/nfc entry matching
+ AOSP
+
+Change-Id: I38a9add859af318d6f6493e5750b6adc8ca1274c
+---
+ generic/private/file_contexts | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/generic/private/file_contexts b/generic/private/file_contexts
+index 2e09355..e50af56 100644
+--- a/generic/private/file_contexts
++++ b/generic/private/file_contexts
+@@ -80,6 +80,5 @@
+ 
+ ####### data files ################
+ /data/dpm(/.*)?                                 u:object_r:vendor_dpmd_data_file:s0
+-/data/nfc(/.*)?                                 u:object_r:nfc_data_file:s0
+ /data/misc/(qcc|qdma)(/.*)?                           u:object_r:vendor_qcc_data_file:s0
+ /data/misc/sxraux(/.*)?                         u:object_r:vendor_sys_sxrauxd_data_file:s0

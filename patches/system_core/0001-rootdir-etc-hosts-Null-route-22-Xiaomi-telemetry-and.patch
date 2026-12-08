@@ -1,0 +1,47 @@
+From ae58b1a7120cb183786e44ab5dc86ce16bd04237 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 05:10:08 +0800
+Subject: [PATCH] rootdir: etc/hosts: Null-route 22 Xiaomi telemetry and
+ tracking domains (FEAT-09)
+
+Change-Id: Ie6283cc198dabb31090ef40a0bfc952b049fba4c
+---
+ rootdir/etc/hosts | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/rootdir/etc/hosts b/rootdir/etc/hosts
+index 649151c..40521ee 100644
+--- a/rootdir/etc/hosts
++++ b/rootdir/etc/hosts
+@@ -1,2 +1,30 @@
+ 127.0.0.1       localhost
+ ::1             ip6-localhost
++
++# ==============================================================================
++# FEAT-09 Layer 2: Xiaomi Telemetry, Tracking & Ad Blackhole Null-Routing
++# ==============================================================================
++0.0.0.0 data.mistat.xiaomi.com
++0.0.0.0 abtest.mistat.xiaomi.com
++0.0.0.0 mistat.xiaomi.com
++0.0.0.0 data.mistat.intl.xiaomi.com
++0.0.0.0 data.mistat.india.xiaomi.com
++0.0.0.0 data.mistat.rus.xiaomi.com
++0.0.0.0 tracking.miui.com
++0.0.0.0 tracking.intl.miui.com
++0.0.0.0 tracking.india.miui.com
++0.0.0.0 tracking.rus.miui.com
++0.0.0.0 one-track-app.10046.mi.com
++0.0.0.0 partner.10046.mi.com
++0.0.0.0 api.ad.xiaomi.com
++0.0.0.0 sdkconfig.ad.xiaomi.com
++0.0.0.0 sdkconfig.intl.ad.xiaomi.com
++0.0.0.0 sdkconfig.india.ad.xiaomi.com
++0.0.0.0 sdkconfig.rus.ad.xiaomi.com
++0.0.0.0 sdkconfig.eu.ad.xiaomi.com
++0.0.0.0 monitor-check.ad.xiaomi.com
++0.0.0.0 api.device.xiaomi.net
++0.0.0.0 api.device.preview.n.xiaomi.net
++0.0.0.0 data.sec.miui.com
++0.0.0.0 verify.sec.xiaomi.com
++0.0.0.0 tz.sec.xiaomi.com

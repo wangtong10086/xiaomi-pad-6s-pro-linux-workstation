@@ -1,0 +1,9 @@
+// Copyright (C) 2026 Xiaomi17 Project
+// SPDX-License-Identifier: Apache-2.0
+
+java_library {
+    name: "sheng_sysctrl_helper",
+    installable: true,
+    platform_apis: true,
+    srcs: ["src/**/*.java"],
+}

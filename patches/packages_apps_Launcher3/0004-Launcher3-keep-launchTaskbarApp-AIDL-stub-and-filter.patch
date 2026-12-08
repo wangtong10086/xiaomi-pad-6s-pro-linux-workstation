@@ -1,0 +1,63 @@
+From c11edb644e897af4bd89ef0cc29ff648822c2513 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 19:50:39 +0800
+Subject: [PATCH 4/4] Launcher3: keep launchTaskbarApp AIDL stub and filter
+ non-app taskbar icons
+
+Change-Id: I09a9963fc0de488cbe347bdb657332015a412c7a
+---
+ .../launcher3/taskbar/TaskbarViewController.java    | 13 ++++++++++---
+ .../android/quickstep/TouchInteractionService.java  |  1 +
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
+index 8318f12..c20b3b3 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarViewController.java
+@@ -89,6 +89,7 @@ import com.android.launcher3.model.data.TaskItemInfo;
+ import com.android.launcher3.taskbar.bubbles.BubbleBarController;
+ import com.android.launcher3.taskbar.bubbles.BubbleControllers;
+ import com.android.launcher3.taskbar.customization.TaskbarAllAppsButtonContainer;
++import com.android.launcher3.taskbar.customization.TaskbarContainer;
+ import com.android.launcher3.taskbar.customization.TaskbarDividerContainer;
+ import com.android.launcher3.taskbar.customization.TaskbarIconsContainer;
+ import com.android.launcher3.taskbar.handoff.HandoffSuggestion;
+@@ -99,6 +100,7 @@ import com.android.launcher3.util.MultiPropertyFactory.MultiProperty;
+ import com.android.launcher3.util.MultiTranslateDelegate;
+ import com.android.launcher3.util.MultiValueAlpha;
+ import com.android.launcher3.util.SandboxContext;
++import com.android.launcher3.views.IconButtonView;
+ import com.android.quickstep.util.GroupTask;
+ import com.android.quickstep.util.SingleTask;
+ import com.android.quickstep.util.SplitTask;
+@@ -527,9 +529,14 @@ public class TaskbarViewController implements TaskbarControllers.LoggableTaskbar
+ 
+             List<View> launchableApps = new ArrayList<>();
+             for (View view : iconViews) {
+-                if (view == null) continue;
+-                // Exclude All Apps container, Divider container, and any non-launchable view
+-                if (view instanceof BubbleTextView || view instanceof FolderIcon || view instanceof AppPairIcon) {
++                if (view == null || view.getVisibility() != View.VISIBLE) continue;
++                // Exclude All Apps container, Divider container, and non-launchable taskbar buttons
++                if (view instanceof IconButtonView || view instanceof TaskbarContainer) {
++                    continue;
++                }
++                Object tag = view.getTag();
++                if ((view instanceof BubbleTextView || view instanceof FolderIcon || view instanceof AppPairIcon)
++                        && (tag instanceof ItemInfo || tag instanceof GroupTask)) {
+                     launchableApps.add(view);
+                 }
+             }
+diff --git a/quickstep/src/com/android/quickstep/TouchInteractionService.java b/quickstep/src/com/android/quickstep/TouchInteractionService.java
+index a12bd1c..07e504c 100644
+--- a/quickstep/src/com/android/quickstep/TouchInteractionService.java
++++ b/quickstep/src/com/android/quickstep/TouchInteractionService.java
+@@ -236,6 +236,7 @@ public class TouchInteractionService extends Service {
+         }
+ 
+         @BinderThread
++        @Override
+         public void launchTaskbarApp(int index) {
+             MAIN_EXECUTOR.execute(() -> executeForTouchInteractionService(tis -> {
+                 TaskbarActivityContext activityContext =

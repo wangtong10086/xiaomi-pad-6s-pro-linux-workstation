@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">外接显示</string>
+    <string name="tile_label">外接显示</string>
+    <string name="desktop_tile_label">桌面窗口</string>
+    <string name="settings_entry_title">外接显示</string>
+    <string name="winp_title">投影</string>
+    <string name="channel_name">外接显示器状态</string>
+</resources>

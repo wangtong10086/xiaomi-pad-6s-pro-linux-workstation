@@ -1,0 +1,25 @@
+From a36892cf19e7f492a20bd130b5a76eca18c6c200 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 13:23:54 +0800
+Subject: [PATCH 2/5] sm8550-common: Remove hardcoded UDFPS fingerprint
+ properties from vendor.prop
+
+---
+ configs/properties/vendor.prop | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/configs/properties/vendor.prop b/configs/properties/vendor.prop
+index 86cac08..b229f50 100644
+--- a/configs/properties/vendor.prop
++++ b/configs/properties/vendor.prop
+@@ -127,9 +127,6 @@ persist.vendor.dpm.vndr.idletimer.mode=default
+ drm.service.enabled=true
+ vendor.wv.oemcrypto.debug.enable_hlos_data_path=true
+ 
+-# Fingerprint
+-persist.vendor.fingerprint.sensor_modules=goodix_fod
+-persist.vendor.fingerprint.type=udfps_optical
+ 
+ # FM
+ vendor.hw.fm.init=0

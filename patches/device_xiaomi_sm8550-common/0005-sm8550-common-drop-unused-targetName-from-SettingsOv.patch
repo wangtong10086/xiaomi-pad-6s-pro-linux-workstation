@@ -1,0 +1,23 @@
+From 8d08d5d5007601e0499305c791d7d6cd73128377 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 20:28:34 +0800
+Subject: [PATCH 5/5] sm8550-common: drop unused targetName from
+ SettingsOverlayCommon
+
+---
+ overlay/SettingsOverlayCommon/AndroidManifest.xml | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/overlay/SettingsOverlayCommon/AndroidManifest.xml b/overlay/SettingsOverlayCommon/AndroidManifest.xml
+index c4f32f5..497eeb6 100644
+--- a/overlay/SettingsOverlayCommon/AndroidManifest.xml
++++ b/overlay/SettingsOverlayCommon/AndroidManifest.xml
+@@ -3,6 +3,5 @@
+     <application android:hasCode="false" />
+     <overlay android:isStatic="true"
+              android:priority="1"
+-             android:targetPackage="com.android.settings"
+-             android:targetName="XiaomiSettingsOverlay" />
++             android:targetPackage="com.android.settings" />
+ </manifest>

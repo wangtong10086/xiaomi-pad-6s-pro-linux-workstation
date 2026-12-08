@@ -1,0 +1,1882 @@
+From 213d8f562c868e7857ecbc5740561dc02cb27668 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 08:18:18 +0800
+Subject: [PATCH 08/17] TerminalApp: polish Linux HWC 144Hz hold, input/cursor
+ suppression, IME toggle & desktop restart
+
+- Hold 144Hz Display.Mode and SurfaceControl frame-rate vote while DisplayActivity is active and visible, releasing on background/invisible, and listen on wake.sock in linux_hwc_jni.cpp for HID VSync wakeups.
+- Suppress duplicate Android mouse cursors (PointerIcon.TYPE_NULL + Pointer Capture) and physical key/mouse leaks under #LINUX_KEY_LOCK, stamp touch packets with CLOCK_MONOTONIC ns, and cache static SurfaceTransaction properties.
+- Add restart_desktop RPC button in MainActivity/DisplayActivity via sysctrl_app.sock, remove TerminalView forced password/ASCII flags, and suppress physical-keyboard soft IME pill unless toggled manually.
+
+Change-Id: Ia1be6a4f23f828e4829d51d36aeda80910eb4028
+---
+ .../terminal/DisplayActivity.kt               | 220 ++++++++++++++--
+ .../terminal/DisplaySurfaceView.kt            |  49 +++-
+ .../terminal/LocalLinuxHwcClient.kt           | 192 +++++++++++++-
+ .../virtualization/terminal/MainActivity.kt   | 222 +++++++++++++++-
+ .../virtualization/terminal/TerminalView.kt   |  74 +++++-
+ android/TerminalApp/jni/linux_hwc_jni.cpp     | 248 +++++++++++++++---
+ .../res/layout/activity_display.xml           |  16 +-
+ .../res/layout/activity_headless.xml          |  21 ++
+ .../TerminalApp/res/values-zh-rCN/strings.xml |   6 +
+ android/TerminalApp/res/values/strings.xml    |  12 +
+ 10 files changed, 994 insertions(+), 66 deletions(-)
+
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+index c38f9d6..43f84f8 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplayActivity.kt
+@@ -30,17 +30,22 @@ import android.system.virtualmachine.VirtualMachine
+ import android.system.virtualmachine.VirtualMachineManager
+ import android.util.Log
+ import android.util.Rational
++import android.view.Display
+ import android.view.InputDevice
++import android.view.KeyCharacterMap
+ import android.view.KeyEvent
+ import android.view.LayoutInflater
+ import android.view.MotionEvent
++import android.view.PointerIcon
+ import android.view.SurfaceView
+ import android.view.View
+ import android.view.ViewGroup
++import android.view.WindowManager
+ import android.view.inputmethod.InputMethodManager
+ import android.widget.Button
+ import android.widget.ImageButton
+ import android.widget.TextView
++import android.widget.Toast
+ import androidx.activity.OnBackPressedCallback
+ import androidx.constraintlayout.widget.ConstraintLayout
+ import androidx.core.view.ViewCompat
+@@ -51,6 +56,8 @@ import androidx.core.view.isVisible
+ import com.android.virtualization.terminal.MainActivity.Companion.PREFIX
+ import com.android.virtualization.terminal.MainActivity.Companion.TAG
+ import com.google.android.material.button.MaterialButton
++import java.util.concurrent.Executors
++import kotlin.math.abs
+ 
+ class DisplayActivity : BaseActivity() {
+     private lateinit var mainView: DisplaySurfaceView
+@@ -61,6 +68,7 @@ class DisplayActivity : BaseActivity() {
+     private lateinit var modifierKeysButton: MaterialButton
+     private lateinit var modifierKeysContainer: ViewGroup
+     private lateinit var mouseLockButton: MaterialButton
++    private lateinit var restartDesktopButton: MaterialButton
+     private lateinit var shortcutLockButton: ImageButton
+     private lateinit var lockStatusBanner: TextView
+     private lateinit var displayFlow: androidx.constraintlayout.helper.widget.Flow
+@@ -68,7 +76,9 @@ class DisplayActivity : BaseActivity() {
+     private lateinit var pictureInPictureParams: PictureInPictureParams
+ 
+     private var modifierKeysView: View? = null
+-    private var hasPointerCapture = false
++    private var manualPointerCapture = false
++    private var isRestartingDesktop = false
++    private val rpcExecutor = Executors.newSingleThreadExecutor()
+     private var debianVm: VirtualMachine? = null
+     private var localDisplayClient: LocalLinuxDisplayClient? = null
+     private var localHwcClient: LocalLinuxHwcClient? = null
+@@ -77,6 +87,7 @@ class DisplayActivity : BaseActivity() {
+     private var userExplicitlyUnlocked = false
+     private var isToolbarVisible = false
+     private var isFullscreenMode = true
++    private var isActivityResumed = false
+     private var windowHasFocus = false
+     private var suppressPipOnUserLeave = false
+     private var switchingToAndroid = false
+@@ -99,6 +110,8 @@ class DisplayActivity : BaseActivity() {
+         object : View.OnAttachStateChangeListener {
+             override fun onViewAttachedToWindow(v: View) {
+                 syncWindowTitle()
++                updateDisplayRefreshRateLock()
++                applyPointerSuppression()
+             }
+ 
+             override fun onViewDetachedFromWindow(v: View) {}
+@@ -157,6 +170,7 @@ class DisplayActivity : BaseActivity() {
+ 
+     override fun onResume() {
+         super.onResume()
++        isActivityResumed = true
+         if (!switchingToAndroid) {
+             startDisplayClient()
+             if (isFullscreenMode && !isInPictureInPictureMode) {
+@@ -164,11 +178,21 @@ class DisplayActivity : BaseActivity() {
+             }
+             syncWindowTitle()
+             mainView.requestFocus()
++            applyPointerSuppression()
+         }
++        updateDisplayRefreshRateLock()
++    }
++
++    override fun onPause() {
++        isActivityResumed = false
++        updateDisplayRefreshRateLock()
++        super.onPause()
+     }
+ 
+     override fun onStop() {
++        isActivityResumed = false
+         switchingToAndroid = false
++        updateDisplayRefreshRateLock()
+         releaseAllLinuxKeys()
+         stopDisplayClient()
+         super.onStop()
+@@ -178,6 +202,7 @@ class DisplayActivity : BaseActivity() {
+         mainHandler.removeCallbacks(hideBannerRunnable)
+         mainHandler.removeCallbacks(clearSuppressPipRunnable)
+         mainHandler.removeCallbacks(clearSwitchingToAndroidRunnable)
++        rpcExecutor.shutdown()
+         clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
+         window.decorView.removeOnAttachStateChangeListener(decorAttachListener)
+         releaseAllLinuxKeys()
+@@ -198,6 +223,17 @@ class DisplayActivity : BaseActivity() {
+         }
+     }
+ 
++    private fun isSoftImeKeyEvent(event: KeyEvent): Boolean {
++        if ((event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) {
++            return true
++        }
++        if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD || event.deviceId < 0) {
++            return true
++        }
++        val dev = event.device
++        return dev == null || dev.isVirtual
++    }
++
+     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+         if (handleLocalHotkey(event)) {
+             return true
+@@ -207,10 +243,14 @@ class DisplayActivity : BaseActivity() {
+                 event.scanCode == 1 ||
+                 (event.scanCode == 158 && event.isFromSource(InputDevice.SOURCE_KEYBOARD))
+         ) {
+-            localHwcClient?.sendKeyEvent(event)
+-            localDisplayClient?.sendKeyEvent(event)
+-            if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+-                debianVm?.sendKeyEvent(0x01.toShort(), event.action == KeyEvent.ACTION_DOWN)
++            val allowForward =
++                !isShortcutLocked || isInPictureInPictureMode || isSoftImeKeyEvent(event)
++            if (allowForward) {
++                localHwcClient?.sendKeyEvent(event)
++                localDisplayClient?.sendKeyEvent(event)
++                if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
++                    debianVm?.sendKeyEvent(0x01.toShort(), event.action == KeyEvent.ACTION_DOWN)
++                }
+             }
+             return true
+         }
+@@ -248,9 +288,9 @@ class DisplayActivity : BaseActivity() {
+         }
+     }
+ 
+-    private fun setupLocalDisplayAndInput() {
++    private fun setupLocalDisplayAndInput(forceHwc: Boolean = false) {
+         cursorView.visibility = View.GONE
+-        val useHwc = java.io.File(filesDir, "ipc/display.sock").exists()
++        val useHwc = forceHwc || java.io.File(filesDir, "ipc/display.sock").exists()
+         val width =
+             if (useHwc) LocalLinuxHwcClient.DEFAULT_WIDTH else LocalLinuxDisplayClient.DEFAULT_WIDTH
+         val height =
+@@ -270,6 +310,13 @@ class DisplayActivity : BaseActivity() {
+                     surfaceView = mainView,
+                     onServerCutText = { text -> handleLinuxCutText(text) },
+                     onHotkey = { hotkeyId -> handleNativeHwcHotkey(hotkeyId) },
++                    onConnected = {
++                        if (!isDestroyed) {
++                            syncWindowTitle()
++                            applyPointerSuppression()
++                            syncAndroidClipboardToLinux()
++                        }
++                    },
+                 )
+             localHwcClient = hwcClient
+             mainView.hwcClient = hwcClient
+@@ -350,9 +397,11 @@ class DisplayActivity : BaseActivity() {
+         modifierKeysButton = findViewById(R.id.modifier_keys_button)
+         modifierKeysContainer = findViewById(R.id.display_activity_modifier_keys_container)
+         mouseLockButton = findViewById(R.id.mouse_lock_button)
++        restartDesktopButton = findViewById(R.id.restart_desktop_button)
+         shortcutLockButton = findViewById(R.id.shortcut_lock_button)
+         lockStatusBanner = findViewById(R.id.lock_status_banner)
+         displayFlow = findViewById(R.id.display_flow)
++        applyPointerSuppression()
+     }
+ 
+     private fun isPortraitOnlyDevice(): Boolean {
+@@ -382,6 +431,7 @@ class DisplayActivity : BaseActivity() {
+         makeFullscreen()
+         updateShortcutLockButtonUi()
+         syncWindowTitle()
++        applyPointerSuppression()
+     }
+ 
+     private fun handleSwitchIntent(intent: Intent?, isNewIntent: Boolean) {
+@@ -429,18 +479,21 @@ class DisplayActivity : BaseActivity() {
+         syncWindowTitle()
+         showLockStatusBanner(locked = true)
+         mainView.requestFocus()
++        applyPointerSuppression()
+     }
+ 
+     private fun switchToAndroid() {
+         switchingToAndroid = true
+         mainHandler.removeCallbacks(clearSwitchingToAndroidRunnable)
+         mainHandler.postDelayed(clearSwitchingToAndroidRunnable, 1500L)
++        updateDisplayRefreshRateLock()
+         isShortcutLocked = false
+         mainView.shortcutLockActive = false
+         releaseAllLinuxKeys()
+         hideLockStatusBanner()
+         updateShortcutLockButtonUi()
+         syncWindowTitle()
++        applyPointerSuppression()
+         suppressPipOnUserLeave = true
+         mainHandler.removeCallbacks(clearSuppressPipRunnable)
+         mainHandler.postDelayed(clearSuppressPipRunnable, 1000L)
+@@ -486,14 +539,12 @@ class DisplayActivity : BaseActivity() {
+         keyboardButton.setOnClickListener { showSoftKeyboard() }
+ 
+         mouseLockButton.setOnClickListener {
+-            hasPointerCapture = !hasPointerCapture
+-            if (hasPointerCapture) {
+-                mainView.requestPointerCapture()
+-            } else {
+-                mainView.releasePointerCapture()
+-            }
++            manualPointerCapture = !manualPointerCapture
++            applyPointerSuppression()
+         }
+ 
++        restartDesktopButton.setOnClickListener { triggerRestartDesktop() }
++
+         shortcutLockButton.setOnClickListener { toggleShortcutLock(showBanner = true) }
+     }
+ 
+@@ -532,6 +583,7 @@ class DisplayActivity : BaseActivity() {
+         mainView.shortcutLockActive = isShortcutLocked && !isInPictureInPictureMode
+         updateShortcutLockButtonUi()
+         syncWindowTitle()
++        applyPointerSuppression()
+         if (showBanner) {
+             showLockStatusBanner(isShortcutLocked)
+         }
+@@ -558,11 +610,13 @@ class DisplayActivity : BaseActivity() {
+         modifierKeysButton.visibility = vis
+         pipButton.visibility = vis
+         mouseLockButton.visibility = vis
++        restartDesktopButton.visibility = if (visible && debianVm == null) View.VISIBLE else View.GONE
+         shortcutLockButton.visibility = vis
+         if (!visible) {
+             modifierKeysView?.isVisible = false
+             modifierKeysContainer.visibility = View.GONE
+         }
++        applyPointerSuppression()
+     }
+ 
+     private fun updateShortcutLockButtonUi() {
+@@ -624,16 +678,75 @@ class DisplayActivity : BaseActivity() {
+             decor.post {
+                 if (!isDestroyed && decor.isAttachedToWindow) {
+                     syncWindowTitle()
++                    applyPointerSuppression()
+                 }
+             }
+         }
+     }
+ 
++    private fun find144HzDisplayMode(): Display.Mode? {
++        val activeDisplay = display ?: window?.decorView?.display ?: return null
++        val activeMode = activeDisplay.mode
++        val matchingSize =
++            activeDisplay.supportedModes.filter { mode ->
++                activeMode == null ||
++                    (mode.physicalWidth == activeMode.physicalWidth &&
++                        mode.physicalHeight == activeMode.physicalHeight)
++            }
++        val candidates = matchingSize.ifEmpty { activeDisplay.supportedModes.toList() }
++        return candidates.firstOrNull { abs(it.refreshRate - 144f) < 1.5f }
++            ?: candidates.maxByOrNull { it.refreshRate }
++    }
++
++    private fun updateDisplayRefreshRateLock() {
++        if (isDestroyed) return
++        val currentWindow = window ?: return
++        val lock144 =
++            isActivityResumed && windowHasFocus && !isInPictureInPictureMode && !switchingToAndroid
++        val targetModeId: Int
++        val targetMinRate: Float
++        val targetMaxRate: Float
++        if (lock144) {
++            targetModeId = find144HzDisplayMode()?.modeId ?: 0
++            targetMinRate = 144f
++            targetMaxRate = 144f
++        } else {
++            targetModeId = 0
++            targetMinRate = 0f
++            targetMaxRate = 0f
++        }
++        val currentLp = currentWindow.attributes
++        if (
++            currentLp.preferredDisplayModeId == targetModeId &&
++                currentLp.preferredMinDisplayRefreshRate == targetMinRate &&
++                currentLp.preferredMaxDisplayRefreshRate == targetMaxRate
++        ) {
++            return
++        }
++        val updatedLp =
++            WindowManager.LayoutParams().apply {
++                copyFrom(currentLp)
++                preferredDisplayModeId = targetModeId
++                preferredMinDisplayRefreshRate = targetMinRate
++                preferredMaxDisplayRefreshRate = targetMaxRate
++            }
++        currentWindow.attributes = updatedLp
++        val decor = currentWindow.decorView
++        if (decor.isAttachedToWindow) {
++            try {
++                windowManager.updateViewLayout(decor, currentWindow.attributes)
++            } catch (e: IllegalArgumentException) {
++                Log.w(TAG, "Skipped display refresh rate layout update", e)
++            }
++        }
++    }
++
+     override fun onPictureInPictureModeChanged(
+         isInPictureInPictureMode: Boolean,
+         newConfig: Configuration,
+     ) {
+         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
++        updateDisplayRefreshRateLock()
+         localHwcClient?.setInPictureInPicture(isInPictureInPictureMode)
+         localDisplayClient?.setInPictureInPicture(isInPictureInPictureMode)
+         if (isInPictureInPictureMode) {
+@@ -642,6 +755,7 @@ class DisplayActivity : BaseActivity() {
+             hideLockStatusBanner()
+             mainView.shortcutLockActive = false
+             syncWindowTitle()
++            applyPointerSuppression()
+         } else {
+             if (!userExplicitlyUnlocked) {
+                 isShortcutLocked = true
+@@ -653,6 +767,80 @@ class DisplayActivity : BaseActivity() {
+                 makeFullscreen()
+             }
+             syncWindowTitle()
++            applyPointerSuppression()
++        }
++    }
++
++    private fun applyPointerSuppression() {
++        if (isDestroyed) return
++        val hideAndroidCursor =
++            isShortcutLocked && windowHasFocus && !isInPictureInPictureMode && !isToolbarVisible
++        val targetIcon =
++            if (hideAndroidCursor) {
++                PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
++            } else {
++                null
++            }
++        window?.decorView?.pointerIcon = targetIcon
++        findViewById<View>(R.id.display_constraint_layout)?.pointerIcon = targetIcon
++        mainView.pointerIcon = targetIcon
++
++        val wantCapture =
++            when {
++                !windowHasFocus || isInPictureInPictureMode || isToolbarVisible -> false
++                isShortcutLocked -> true
++                else -> manualPointerCapture
++            }
++        if (wantCapture) {
++            if (!mainView.hasPointerCapture()) {
++                mainView.requestPointerCapture()
++            }
++        } else {
++            if (mainView.hasPointerCapture()) {
++                mainView.releasePointerCapture()
++            }
++        }
++    }
++
++    private fun triggerRestartDesktop() {
++        if (isRestartingDesktop || debianVm != null) return
++        isRestartingDesktop = true
++        restartDesktopButton.isEnabled = false
++        releaseAllLinuxKeys()
++        Toast.makeText(this, R.string.restart_desktop_in_progress, Toast.LENGTH_SHORT).show()
++        rpcExecutor.execute {
++            val res = LocalLinuxHwcClient.restartDesktop(applicationContext)
++            runOnUiThread {
++                if (isDestroyed) return@runOnUiThread
++                isRestartingDesktop = false
++                restartDesktopButton.isEnabled = true
++                if (res.isSuccess) {
++                    if (localHwcClient != null) {
++                        localHwcClient?.reconnect()
++                    } else {
++                        localDisplayClient?.stop()
++                        localDisplayClient?.destroy()
++                        localDisplayClient = null
++                        mainView.displayClient = null
++                        setupLocalDisplayAndInput(forceHwc = true)
++                        localHwcClient?.start()
++                    }
++                    syncWindowTitle()
++                    setToolbarVisible(false)
++                    makeFullscreen()
++                    mainView.requestFocus()
++                    applyPointerSuppression()
++                    Toast.makeText(this, R.string.restart_desktop_success, Toast.LENGTH_SHORT)
++                        .show()
++                } else {
++                    val err = res.exceptionOrNull()?.message ?: "unknown error"
++                    Toast.makeText(
++                        this,
++                        getString(R.string.restart_desktop_failed, err),
++                        Toast.LENGTH_LONG,
++                    ).show()
++                }
++            }
+         }
+     }
+ 
+@@ -738,18 +926,18 @@ class DisplayActivity : BaseActivity() {
+     override fun onWindowFocusChanged(hasFocus: Boolean) {
+         super.onWindowFocusChanged(hasFocus)
+         windowHasFocus = hasFocus
++        updateDisplayRefreshRateLock()
+         if (!hasFocus) {
+             releaseAllLinuxKeys()
+             syncWindowTitle()
++            applyPointerSuppression()
+             return
+         }
+-        if (hasPointerCapture) {
+-            mainView.requestPointerCapture()
+-        }
+         if (isFullscreenMode && !isInPictureInPictureMode) {
+             makeFullscreen()
+         }
+         syncWindowTitle()
++        applyPointerSuppression()
+         if (!isInPictureInPictureMode) {
+             syncAndroidClipboardToLinux()
+         }
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+index 65d2ceb..61134b7 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/DisplaySurfaceView.kt
+@@ -19,8 +19,10 @@ import android.content.Context
+ import android.system.virtualmachine.VirtualMachine
+ import android.text.InputType
+ import android.util.AttributeSet
++import android.view.KeyCharacterMap
+ import android.view.KeyEvent
+ import android.view.MotionEvent
++import android.view.PointerIcon
+ import android.view.SurfaceView
+ import android.view.inputmethod.BaseInputConnection
+ import android.view.inputmethod.EditorInfo
+@@ -33,11 +35,39 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+     var hwcClient: LocalLinuxHwcClient? = null
+     var localKeyCallback: ((KeyEvent) -> Boolean)? = null
+     var shortcutLockActive: Boolean = true
++        set(value) {
++            field = value
++            pointerIcon =
++                if (value) {
++                    PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
++                } else {
++                    null
++                }
++        }
+     var onLocalHotkey: ((KeyEvent) -> Boolean)? = null
+ 
+     init {
+         setFocusable(true)
+         setFocusableInTouchMode(true)
++        pointerIcon = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
++    }
++
++    override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
++        if (shortcutLockActive) {
++            return PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
++        }
++        return super.onResolvePointerIcon(event, pointerIndex)
++    }
++
++    private fun isSoftImeKeyEvent(event: KeyEvent): Boolean {
++        if ((event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) {
++            return true
++        }
++        if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD || event.deviceId < 0) {
++            return true
++        }
++        val dev = event.device
++        return dev == null || dev.isVirtual
+     }
+ 
+     private fun forwardKeyEvent(event: KeyEvent): Boolean? {
+@@ -59,8 +89,14 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         if (onLocalHotkey?.invoke(event) == true) {
+             return true
+         }
+-        if (shortcutLockActive && !isAndroidPassthroughKey(keyCode)) {
+-            forwardKeyEvent(event)?.let { return it }
++        if (shortcutLockActive) {
++            if (isAndroidPassthroughKey(keyCode)) {
++                return super.onKeyPreIme(keyCode, event)
++            }
++            if (isSoftImeKeyEvent(event)) {
++                forwardKeyEvent(event)?.let { return it }
++            }
++            return true
+         }
+         return super.onKeyPreIme(keyCode, event)
+     }
+@@ -72,6 +108,12 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+         if (onLocalHotkey?.invoke(event) == true) {
+             return true
+         }
++        if (shortcutLockActive) {
++            if (isSoftImeKeyEvent(event)) {
++                forwardKeyEvent(event)?.let { return it }
++            }
++            return true
++        }
+         forwardKeyEvent(event)?.let { return it }
+         return super.dispatchKeyEvent(event)
+     }
+@@ -192,6 +234,9 @@ class DisplaySurfaceView(context: Context, attrs: AttributeSet) : SurfaceView(co
+             if (onLocalHotkey?.invoke(event) == true) {
+                 return true
+             }
++            if (shortcutLockActive && !isSoftImeKeyEvent(event)) {
++                return !isAndroidPassthroughKey(event.keyCode)
++            }
+             forwardKeyEvent(event)?.let { return it }
+             if (event.isShiftPressed || shouldSyntheticallyPressShift(event)) {
+                 virtualMachine.sendKeyEvent(HARDWARE_KEYCODE_SHIFT, true)
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+index a41c39e..b85db63 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/LocalLinuxHwcClient.kt
+@@ -15,6 +15,9 @@
+  */
+ package com.android.virtualization.terminal
+ 
++import android.content.Context
++import android.net.LocalSocket
++import android.net.LocalSocketAddress
+ import android.os.Handler
+ import android.os.Looper
+ import android.util.Log
+@@ -24,8 +27,11 @@ import android.view.MotionEvent
+ import android.view.Surface
+ import android.view.SurfaceHolder
+ import androidx.annotation.Keep
++import java.io.BufferedReader
+ import java.io.File
++import java.io.InputStreamReader
+ import java.nio.charset.StandardCharsets
++import org.json.JSONObject
+ 
+ /**
+  * Zero-copy Wayland/SurfaceControl display & input client for local Linux desktop.
+@@ -38,6 +44,7 @@ class LocalLinuxHwcClient(
+     private val surfaceView: DisplaySurfaceView,
+     private val onServerCutText: (String) -> Unit,
+     private val onHotkey: (Int) -> Unit,
++    private val onConnected: () -> Unit = {},
+ ) {
+     private val mainHandler = Handler(Looper.getMainLooper())
+     private val stateLock = Any()
+@@ -130,6 +137,20 @@ class LocalLinuxHwcClient(
+         }
+     }
+ 
++    fun reconnect() {
++        synchronized(stateLock) {
++            if (destroyed || nativeHandle == 0L) return
++            lastMouseButtons = 0
++            if (started) {
++                started = false
++                nativeStop(nativeHandle)
++            }
++            nativeSetVisible(nativeHandle, true)
++            started = true
++            nativeStart(nativeHandle)
++        }
++    }
++
+     fun destroy() {
+         val handleToFree: Long
+         synchronized(stateLock) {
+@@ -244,6 +265,11 @@ class LocalLinuxHwcClient(
+         mainHandler.post { onHotkey(hotkeyId) }
+     }
+ 
++    @Keep
++    private fun onNativeDisplayConnected() {
++        mainHandler.post { onConnected() }
++    }
++
+     private fun handleTouchEvent(event: MotionEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L) return false
+@@ -251,14 +277,17 @@ class LocalLinuxHwcClient(
+         val vh = surfaceView.height
+         if (vw <= 0 || vh <= 0) return false
+ 
+-        val isMouseTool =
+-            isPointerMotionSource(event) ||
+-                (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
++        val isGrabbedDesktop = surfaceView.shortcutLockActive && !inPictureInPicture
++        val isMouseOrTouchpad = isPointerOrMouseToolEvent(event)
++        if (isGrabbedDesktop && isMouseOrTouchpad) {
++            // Hardware mouse/touchpad is owned by sheng-input-mux (EVIOCGRAB); do not duplicate.
++            return true
++        }
+ 
+-        if (!surfaceView.shortcutLockActive || inPictureInPicture || isMouseTool) {
++        if (!isGrabbedDesktop) {
+             val xNorm = (event.x / vw.toFloat()).coerceIn(0f, 1f)
+             val yNorm = (event.y / vh.toFloat()).coerceIn(0f, 1f)
+-            if (isMouseTool) {
++            if (isMouseOrTouchpad) {
+                 nativeSendUnlockedKeyMouse(h, KIND_ABS_MOTION, 0, 0, xNorm, yNorm, 0f, 0f)
+                 emitMouseButtonDiff(h, mapMouseButtons(event.buttonState), xNorm, yNorm)
+             } else {
+@@ -279,6 +308,10 @@ class LocalLinuxHwcClient(
+             return true
+         }
+ 
++        if (!isDirectTouchOrStylusEvent(event)) {
++            return false
++        }
++
+         val timeNs = System.nanoTime()
+         when (event.actionMasked) {
+             MotionEvent.ACTION_DOWN -> {
+@@ -324,6 +357,7 @@ class LocalLinuxHwcClient(
+     private fun handleHoverEvent(event: MotionEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L || !isPointerMotionSource(event)) return false
++        if (surfaceView.shortcutLockActive && !inPictureInPicture) return true
+         val vw = surfaceView.width
+         val vh = surfaceView.height
+         if (vw <= 0 || vh <= 0) return false
+@@ -336,6 +370,7 @@ class LocalLinuxHwcClient(
+     private fun handleGenericMotionEvent(event: MotionEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L || !isPointerMotionSource(event)) return false
++        if (surfaceView.shortcutLockActive && !inPictureInPicture) return true
+         val vw = surfaceView.width
+         val vh = surfaceView.height
+         if (vw <= 0 || vh <= 0) return false
+@@ -369,6 +404,7 @@ class LocalLinuxHwcClient(
+     private fun handleCapturedPointerEvent(event: MotionEvent): Boolean {
+         val h = synchronized(stateLock) { nativeHandle }
+         if (h == 0L) return false
++        if (surfaceView.shortcutLockActive && !inPictureInPicture) return true
+         val dx = event.x
+         val dy = event.y
+         when (event.actionMasked) {
+@@ -444,6 +480,36 @@ class LocalLinuxHwcClient(
+             event.isFromSource(InputDevice.SOURCE_TOUCHPAD) ||
+             event.isFromSource(InputDevice.SOURCE_TRACKBALL)
+ 
++    private fun isPointerOrMouseToolEvent(event: MotionEvent): Boolean {
++        if (isPointerMotionSource(event)) return true
++        for (i in 0 until event.pointerCount) {
++            if (event.getToolType(i) == MotionEvent.TOOL_TYPE_MOUSE) {
++                return true
++            }
++        }
++        return false
++    }
++
++    private fun isDirectTouchOrStylusEvent(event: MotionEvent): Boolean {
++        if (
++            event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) ||
++                event.isFromSource(InputDevice.SOURCE_STYLUS)
++        ) {
++            return true
++        }
++        for (i in 0 until event.pointerCount) {
++            val tool = event.getToolType(i)
++            if (
++                tool == MotionEvent.TOOL_TYPE_FINGER ||
++                    tool == MotionEvent.TOOL_TYPE_STYLUS ||
++                    tool == MotionEvent.TOOL_TYPE_ERASER
++            ) {
++                return true
++            }
++        }
++        return false
++    }
++
+     private fun androidKeyCodeToLinux(keyCode: Int): Int =
+         when (keyCode) {
+             KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK -> 1
+@@ -531,6 +597,11 @@ class LocalLinuxHwcClient(
+             KeyEvent.KEYCODE_NUMPAD_DOT -> 83
+             KeyEvent.KEYCODE_F11 -> 87
+             KeyEvent.KEYCODE_F12 -> 88
++            KeyEvent.KEYCODE_ZENKAKU_HANKAKU -> 85
++            KeyEvent.KEYCODE_RO -> 89
++            KeyEvent.KEYCODE_HENKAN -> 92
++            KeyEvent.KEYCODE_KATAKANA_HIRAGANA -> 93
++            KeyEvent.KEYCODE_MUHENKAN -> 94
+             KeyEvent.KEYCODE_NUMPAD_ENTER -> 96
+             KeyEvent.KEYCODE_CTRL_RIGHT -> 97
+             KeyEvent.KEYCODE_NUMPAD_DIVIDE -> 98
+@@ -546,12 +617,48 @@ class LocalLinuxHwcClient(
+             KeyEvent.KEYCODE_PAGE_DOWN -> 109
+             KeyEvent.KEYCODE_INSERT -> 110
+             KeyEvent.KEYCODE_FORWARD_DEL -> 111
++            KeyEvent.KEYCODE_VOLUME_MUTE -> 113
++            KeyEvent.KEYCODE_VOLUME_DOWN -> 114
++            KeyEvent.KEYCODE_VOLUME_UP -> 115
++            KeyEvent.KEYCODE_POWER -> 116
+             KeyEvent.KEYCODE_NUMPAD_EQUALS -> 117
+             KeyEvent.KEYCODE_BREAK -> 119
+             KeyEvent.KEYCODE_NUMPAD_COMMA -> 121
++            KeyEvent.KEYCODE_EISU -> 123
++            KeyEvent.KEYCODE_YEN -> 124
+             KeyEvent.KEYCODE_META_LEFT -> 125
+             KeyEvent.KEYCODE_META_RIGHT -> 126
+             KeyEvent.KEYCODE_MENU -> 139
++            KeyEvent.KEYCODE_SLEEP -> 142
++            KeyEvent.KEYCODE_WAKEUP -> 143
++            KeyEvent.KEYCODE_MEDIA_EJECT -> 161
++            KeyEvent.KEYCODE_MEDIA_NEXT -> 163
++            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> 164
++            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> 165
++            KeyEvent.KEYCODE_MEDIA_STOP -> 166
++            KeyEvent.KEYCODE_MEDIA_RECORD -> 167
++            KeyEvent.KEYCODE_MEDIA_REWIND -> 168
++            KeyEvent.KEYCODE_HOME -> 172
++            KeyEvent.KEYCODE_F13 -> 183
++            KeyEvent.KEYCODE_F14 -> 184
++            KeyEvent.KEYCODE_F15 -> 185
++            KeyEvent.KEYCODE_F16 -> 186
++            KeyEvent.KEYCODE_F17 -> 187
++            KeyEvent.KEYCODE_F18 -> 188
++            KeyEvent.KEYCODE_F19 -> 189
++            KeyEvent.KEYCODE_F20 -> 190
++            KeyEvent.KEYCODE_F21 -> 191
++            KeyEvent.KEYCODE_F22 -> 192
++            KeyEvent.KEYCODE_F23 -> 193
++            KeyEvent.KEYCODE_F24 -> 194
++            KeyEvent.KEYCODE_MEDIA_PAUSE -> 201
++            KeyEvent.KEYCODE_MEDIA_PLAY -> 207
++            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> 208
++            KeyEvent.KEYCODE_SEARCH -> 217
++            KeyEvent.KEYCODE_BRIGHTNESS_DOWN -> 224
++            KeyEvent.KEYCODE_BRIGHTNESS_UP -> 225
++            KeyEvent.KEYCODE_MUTE -> 248
++            KeyEvent.KEYCODE_FUNCTION -> 464
+             else -> 0
+         }
+ 
+@@ -587,6 +694,81 @@ class LocalLinuxHwcClient(
+         private const val BIT_MIDDLE = 1 shl 2
+         private const val BIT_SIDE = 1 shl 3
+         private const val BIT_EXTRA = 1 shl 4
++        private const val SYSCTRL_APP_SOCK = "ipc/sysctrl_app.sock"
++        private const val RPC_TIMEOUT_MS = 25_000
++        private const val IME_RPC_TIMEOUT_MS = 2_500
++
++        private fun callSysctrlRpc(
++            context: Context,
++            method: String,
++            params: JSONObject?,
++            timeoutMs: Int,
++        ): Result<JSONObject?> {
++            val sockFile = File(context.filesDir, SYSCTRL_APP_SOCK)
++            if (!sockFile.exists()) {
++                return Result.failure(IllegalStateException("sysctrl_app.sock unavailable"))
++            }
++            return try {
++                LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
++                    sock.connect(
++                        LocalSocketAddress(
++                            sockFile.absolutePath,
++                            LocalSocketAddress.Namespace.FILESYSTEM,
++                        )
++                    )
++                    sock.soTimeout = timeoutMs
++                    val reqObj = JSONObject().put("id", 1).put("method", method)
++                    if (params != null) {
++                        reqObj.put("params", params)
++                    }
++                    val req = reqObj.toString() + "\n"
++                    val out = sock.outputStream
++                    out.write(req.toByteArray(StandardCharsets.UTF_8))
++                    out.flush()
++                    val reader =
++                        BufferedReader(
++                            InputStreamReader(sock.inputStream, StandardCharsets.UTF_8)
++                        )
++                    val line =
++                        reader.readLine()
++                            ?: return Result.failure(
++                                IllegalStateException("Empty response from sysctrl_app.sock")
++                            )
++                    val resp = JSONObject(line)
++                    if (resp.optBoolean("ok", false)) {
++                        Result.success(resp.optJSONObject("result"))
++                    } else {
++                        val errMsg =
++                            when (val err = resp.opt("error")) {
++                                is JSONObject -> err.optString("message", err.toString())
++                                is String -> err
++                                else -> line
++                            }
++                        Result.failure(
++                            IllegalStateException(errMsg.ifEmpty { "$method failed" })
++                        )
++                    }
++                }
++            } catch (e: Exception) {
++                Log.w(TAG, "$method RPC failed", e)
++                Result.failure(e)
++            }
++        }
++
++        fun restartDesktop(context: Context): Result<String> {
++            return callSysctrlRpc(context, "restart_desktop", null, RPC_TIMEOUT_MS).map {
++                it?.optString("message", "").orEmpty()
++            }
++        }
++
++        fun setShowImeWithHardKeyboard(context: Context, enabled: Boolean): Result<Unit> {
++            return callSysctrlRpc(
++                context,
++                "set_ime_with_hard_keyboard",
++                JSONObject().put("enabled", enabled),
++                IME_RPC_TIMEOUT_MS,
++            ).map {}
++        }
+ 
+         init {
+             System.loadLibrary("linux_hwc_jni")
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+index 8b68c0c..550d586 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+@@ -35,14 +35,17 @@ import android.os.SystemProperties
+ import android.provider.Settings
+ import android.util.DisplayMetrics
+ import android.util.Log
++import android.view.KeyCharacterMap
+ import android.view.KeyEvent
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.WindowManager
+ import android.view.accessibility.AccessibilityManager
++import android.view.inputmethod.InputMethodManager
+ import android.widget.Button
+ import android.widget.HorizontalScrollView
+ import android.widget.RelativeLayout
++import android.widget.Toast
+ import android.window.OnBackInvokedCallback
+ import android.window.OnBackInvokedDispatcher
+ import androidx.activity.OnBackPressedCallback
+@@ -51,6 +54,8 @@ import androidx.activity.result.ActivityResultCallback
+ import androidx.activity.result.ActivityResultLauncher
+ import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
+ import androidx.activity.viewModels
++import androidx.core.view.WindowInsetsCompat
++import androidx.core.view.WindowInsetsControllerCompat
+ import androidx.viewpager2.widget.ViewPager2
+ import com.android.internal.annotations.VisibleForTesting
+ import com.android.microdroid.test.common.DeviceProperties
+@@ -85,6 +90,12 @@ public class MainActivity :
+     private val terminalViewModel: TerminalViewModel by viewModels()
+     private var isVmRunning = false
+     private var lastEscapeSentUptimeMs: Long = 0L
++    private lateinit var toggleKeyboardButton: Button
++    private lateinit var restartDesktopButton: Button
++    private var manualSoftImeEnabled = false
++    private var hardKeyboardImeAssistEnabled = false
++    private var isRestartingDesktop = false
++    private val rpcExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+ 
+     fun recordEscapeSent() {
+         lastEscapeSentUptimeMs = SystemClock.uptimeMillis()
+@@ -170,6 +181,8 @@ public class MainActivity :
+         displayMenu = findViewById<Button>(R.id.display_button)
+         tabAddButton = findViewById<Button>(R.id.tab_add_button)
+         tabScrollView = findViewById<HorizontalScrollView>(R.id.tab_scrollview)
++        toggleKeyboardButton = findViewById<Button>(R.id.toggle_keyboard_button)
++        restartDesktopButton = findViewById<Button>(R.id.restart_desktop_button)
+         val modifierKeysContainerView =
+             findViewById<RelativeLayout>(R.id.modifier_keys_container) as ViewGroup
+ 
+@@ -178,6 +191,15 @@ public class MainActivity :
+             this.startActivity(intent)
+         }
+ 
++        toggleKeyboardButton.setOnClickListener { toggleSoftKeyboard() }
++
++        val localDesktopSupported =
++            Flags.terminalGuiSupport() && !java.io.File("/dev/kvm").exists()
++        restartDesktopButton.visibility = if (localDesktopSupported) View.VISIBLE else View.GONE
++        restartDesktopButton.setOnClickListener { triggerRestartDesktop() }
++
++        updateSoftInputPolicy()
++
+         displayMenu?.also {
+             it.visibility = if (Flags.terminalGuiSupport()) View.VISIBLE else View.GONE
+             it.isEnabled = Flags.terminalGuiSupport() && !java.io.File("/dev/kvm").exists()
+@@ -258,7 +280,176 @@ public class MainActivity :
+     override fun onConfigurationChanged(newConfig: Configuration) {
+         super.onConfigurationChanged(newConfig)
+         lockOrientationIfNecessary()
++        updateSoftInputPolicy()
++        modifierKeysController.update()
++    }
++
++    private fun hasHardwareQwertyKeyboard(): Boolean =
++        resources.configuration.keyboard == Configuration.KEYBOARD_QWERTY
++
++    private fun isPhysicalKeyEvent(event: KeyEvent): Boolean {
++        if (event.isSystem || (event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) {
++            return false
++        }
++        if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD || event.deviceId <= 0) {
++            return false
++        }
++        val dev = event.device
++        return dev != null && !dev.isVirtual
++    }
++
++    private fun updateSoftInputPolicy() {
++        val hwQwerty = hasHardwareQwertyKeyboard()
++        val allowAutoSoftIme = !hwQwerty || manualSoftImeEnabled
++        val stateFlag =
++            when {
++                manualSoftImeEnabled -> WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
++                hwQwerty -> WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
++                else -> WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
++            }
++        val adjustMode =
++            window.attributes.softInputMode and WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST
++        window.setSoftInputMode(stateFlag or adjustMode)
++
++        for (fragment in terminalViewModel.terminalTabFragments) {
++            fragment.getTerminalViewOrNull()?.apply {
++                this.manualSoftImeEnabled = this@MainActivity.manualSoftImeEnabled
++                this.showSoftInputOnFocus = allowAutoSoftIme
++            }
++        }
++        findActiveTerminalView()?.apply {
++            this.manualSoftImeEnabled = this@MainActivity.manualSoftImeEnabled
++            this.showSoftInputOnFocus = allowAutoSoftIme
++        }
++        if (::toggleKeyboardButton.isInitialized) {
++            toggleKeyboardButton.isSelected = manualSoftImeEnabled
++            toggleKeyboardButton.alpha = if (manualSoftImeEnabled) 1.0f else 0.7f
++        }
++    }
++
++    private fun setHardKeyboardImeAssist(enabled: Boolean) {
++        if (java.io.File("/dev/kvm").exists() || rpcExecutor.isShutdown) {
++            return
++        }
++        rpcExecutor.execute {
++            val res = LocalLinuxHwcClient.setShowImeWithHardKeyboard(applicationContext, enabled)
++            if (res.isFailure) {
++                Log.w(TAG, "set_ime_with_hard_keyboard($enabled) failed", res.exceptionOrNull())
++            }
++        }
++    }
++
++    private fun disableManualSoftImeOnLeave() {
++        val hadEnabled = manualSoftImeEnabled || hardKeyboardImeAssistEnabled
++        if (!hadEnabled) {
++            return
++        }
++        manualSoftImeEnabled = false
++        hardKeyboardImeAssistEnabled = false
++        updateSoftInputPolicy()
++        val imm = getSystemService(InputMethodManager::class.java)
++        val tv = findActiveTerminalView()
++        val hideToken = tv?.windowToken ?: window.decorView.windowToken
++        if (hideToken != null) {
++            imm?.hideSoftInputFromWindow(hideToken, 0)
++        }
++        WindowInsetsControllerCompat(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
++        if (tv != null) {
++            imm?.restartInput(tv)
++        }
++        if (::modifierKeysController.isInitialized) {
++            modifierKeysController.update()
++        }
++        setHardKeyboardImeAssist(false)
++    }
++
++    private fun toggleSoftKeyboard() {
++        val imm = getSystemService(InputMethodManager::class.java)
++        val tv = findActiveTerminalView()
++        if (!hasHardwareQwertyKeyboard()) {
++            if (tv != null) {
++                if (!tv.hasFocus()) {
++                    tv.requestFocus()
++                }
++                tv.focusTerminal()
++                if (tv.isFullSoftImeShowing()) {
++                    imm?.hideSoftInputFromWindow(tv.windowToken, 0)
++                } else {
++                    imm?.showSoftInput(tv, 0)
++                }
++            }
++            return
++        }
++        manualSoftImeEnabled = !manualSoftImeEnabled
++        updateSoftInputPolicy()
+         modifierKeysController.update()
++        if (manualSoftImeEnabled) {
++            val showImeUi = {
++                if (!isDestroyed && manualSoftImeEnabled) {
++                    findActiveTerminalView()?.let { activeTv ->
++                        if (!activeTv.hasFocus()) {
++                            activeTv.requestFocus()
++                        }
++                        activeTv.focusTerminal()
++                        imm?.restartInput(activeTv)
++                        WindowInsetsControllerCompat(window, activeTv).show(
++                            WindowInsetsCompat.Type.ime()
++                        )
++                        @Suppress("DEPRECATION")
++                        imm?.showSoftInput(activeTv, InputMethodManager.SHOW_FORCED)
++                    }
++                }
++            }
++            if (!java.io.File("/dev/kvm").exists() && !rpcExecutor.isShutdown) {
++                hardKeyboardImeAssistEnabled = true
++                rpcExecutor.execute {
++                    val res =
++                        LocalLinuxHwcClient.setShowImeWithHardKeyboard(applicationContext, true)
++                    if (res.isFailure) {
++                        Log.w(TAG, "set_ime_with_hard_keyboard(true) failed", res.exceptionOrNull())
++                    }
++                    runOnUiThread { showImeUi() }
++                }
++            } else {
++                showImeUi()
++            }
++        } else {
++            hardKeyboardImeAssistEnabled = false
++            imm?.hideSoftInputFromWindow(tv?.windowToken, 0)
++            WindowInsetsControllerCompat(window, window.decorView).hide(
++                WindowInsetsCompat.Type.ime()
++            )
++            if (tv != null) {
++                imm?.restartInput(tv)
++            }
++            setHardKeyboardImeAssist(false)
++        }
++    }
++
++    private fun triggerRestartDesktop() {
++        if (isRestartingDesktop || java.io.File("/dev/kvm").exists()) return
++        isRestartingDesktop = true
++        restartDesktopButton.isEnabled = false
++        Toast.makeText(this, R.string.restart_desktop_in_progress, Toast.LENGTH_SHORT).show()
++        rpcExecutor.execute {
++            val res = LocalLinuxHwcClient.restartDesktop(applicationContext)
++            runOnUiThread {
++                if (isDestroyed) return@runOnUiThread
++                isRestartingDesktop = false
++                restartDesktopButton.isEnabled = true
++                if (res.isSuccess) {
++                    Toast.makeText(this, R.string.restart_desktop_success, Toast.LENGTH_SHORT)
++                        .show()
++                } else {
++                    val err = res.exceptionOrNull()?.message ?: "unknown error"
++                    Toast.makeText(
++                        this,
++                        getString(R.string.restart_desktop_failed, err),
++                        Toast.LENGTH_LONG,
++                    ).show()
++                }
++            }
++        }
+     }
+ 
+     @Deprecated("Deprecated in Java")
+@@ -293,10 +484,17 @@ public class MainActivity :
+         if (event.action == KeyEvent.ACTION_DOWN) {
+             val tv = findActiveTerminalView()
+             if (tv != null) {
+-                if (currentFocus !== tv) {
++                val hwQwerty = hasHardwareQwertyKeyboard()
++                val alreadyFocused = currentFocus === tv || tv.hasFocus()
++                if (!alreadyFocused) {
+                     tv.requestFocus()
++                    if (!hwQwerty || manualSoftImeEnabled) {
++                        tv.focusTerminal()
++                    }
++                }
++                if (hwQwerty && !manualSoftImeEnabled && isPhysicalKeyEvent(event)) {
++                    tv.hideFullSoftKeyboardIfShowing(force = false)
+                 }
+-                tv.focusTerminal()
+             }
+         }
+         return super.dispatchKeyEvent(event)
+@@ -312,7 +510,20 @@ public class MainActivity :
+         activityResultLauncher.launch(intent)
+     }
+ 
++    override fun onResume() {
++        super.onResume()
++        updateSoftInputPolicy()
++        if (hasHardwareQwertyKeyboard() && !manualSoftImeEnabled) {
++            hardKeyboardImeAssistEnabled = false
++            setHardKeyboardImeAssist(false)
++            findActiveTerminalView()?.let { tv ->
++                getSystemService(InputMethodManager::class.java)?.restartInput(tv)
++            }
++        }
++    }
++
+     override fun onPause() {
++        disableManualSoftImeOnLeave()
+         super.onPause()
+         MediaScannerConnection.scanFile(
+             this,
+@@ -322,6 +533,11 @@ public class MainActivity :
+         )
+     }
+ 
++    override fun onStop() {
++        disableManualSoftImeOnLeave()
++        super.onStop()
++    }
++
+     private fun getTerminalServiceUrl(ipAddress: String?, port: Int): URL? {
+         val config = resources.configuration
+         // TODO: Always enable screenReaderMode (b/395845063)
+@@ -354,7 +570,9 @@ public class MainActivity :
+     }
+ 
+     override fun onDestroy() {
++        disableManualSoftImeOnLeave()
+         executorService.shutdown()
++        rpcExecutor.shutdown()
+         getSystemService<AccessibilityManager>(AccessibilityManager::class.java)
+             .removeAccessibilityStateChangeListener(this)
+         if (isVmRunning) {
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalView.kt b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalView.kt
+index 318a5f1..f4a0b6b 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalView.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalView.kt
+@@ -16,6 +16,7 @@
+ package com.android.virtualization.terminal
+ 
+ import android.content.Context
++import android.content.res.Configuration
+ import android.graphics.Rect
+ import android.os.Bundle
+ import android.text.InputType
+@@ -23,6 +24,7 @@ import android.text.TextUtils
+ import android.util.AttributeSet
+ import android.util.Log
+ import android.view.KeyEvent
++import android.view.MotionEvent
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.accessibility.AccessibilityEvent
+@@ -31,7 +33,10 @@ import android.view.accessibility.AccessibilityNodeInfo
+ import android.view.accessibility.AccessibilityNodeProvider
+ import android.view.inputmethod.EditorInfo
+ import android.view.inputmethod.InputConnection
++import android.view.inputmethod.InputMethodManager
+ import android.webkit.WebView
++import androidx.core.view.ViewCompat
++import androidx.core.view.WindowInsetsCompat
+ import com.android.virtualization.terminal.MainActivity.Companion.TAG
+ import java.io.IOException
+ 
+@@ -53,6 +58,56 @@ class TerminalView(context: Context, attrs: AttributeSet?) :
+             it.addAccessibilityStateChangeListener(this)
+         }
+ 
++    var manualSoftImeEnabled: Boolean = false
++    var showSoftInputOnFocus: Boolean = !hasHardwareQwertyKeyboard()
++
++    fun hasHardwareQwertyKeyboard(): Boolean =
++        resources.configuration.keyboard == Configuration.KEYBOARD_QWERTY
++
++    fun isFullSoftImeShowing(): Boolean {
++        val imeBottom =
++            ViewCompat.getRootWindowInsets(this)?.getInsets(WindowInsetsCompat.Type.ime())?.bottom
++                ?: 0
++        val thresholdPx = (140f * resources.displayMetrics.density).toInt()
++        return imeBottom > thresholdPx
++    }
++
++    fun hideFullSoftKeyboardIfShowing(force: Boolean = false) {
++        if (!force && !isFullSoftImeShowing()) {
++            return
++        }
++        val imm = context.getSystemService(InputMethodManager::class.java) ?: return
++        imm.hideSoftInputFromWindow(windowToken, 0)
++    }
++
++    override fun onConfigurationChanged(newConfig: Configuration) {
++        super.onConfigurationChanged(newConfig)
++        val hwQwerty = newConfig.keyboard == Configuration.KEYBOARD_QWERTY
++        showSoftInputOnFocus = !hwQwerty || manualSoftImeEnabled
++        if (hwQwerty && !manualSoftImeEnabled) {
++            post { hideFullSoftKeyboardIfShowing(force = true) }
++        }
++    }
++
++    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
++        super.onFocusChanged(focused, direction, previouslyFocusedRect)
++        if (focused && !showSoftInputOnFocus && !manualSoftImeEnabled && hasHardwareQwertyKeyboard()) {
++            post { hideFullSoftKeyboardIfShowing(force = false) }
++        }
++    }
++
++    override fun onTouchEvent(event: MotionEvent): Boolean {
++        val handled = super.onTouchEvent(event)
++        if (
++            event.actionMasked == MotionEvent.ACTION_UP &&
++                !manualSoftImeEnabled &&
++                hasHardwareQwertyKeyboard()
++        ) {
++            postDelayed({ hideFullSoftKeyboardIfShowing(force = false) }, 60L)
++        }
++        return handled
++    }
++
+     @Throws(IOException::class)
+     private fun readAssetAsString(context: Context, filePath: String): String {
+         return String(context.assets.open(filePath).readAllBytes())
+@@ -101,6 +156,9 @@ class TerminalView(context: Context, attrs: AttributeSet?) :
+         super.onWindowFocusChanged(hasWindowFocus)
+         if (hasWindowFocus) {
+             focusTerminal()
++            if (!showSoftInputOnFocus && !manualSoftImeEnabled && hasHardwareQwertyKeyboard()) {
++                postDelayed({ hideFullSoftKeyboardIfShowing(force = false) }, 60L)
++            }
+         }
+     }
+ 
+@@ -343,14 +401,22 @@ class TerminalView(context: Context, attrs: AttributeSet?) :
+         return p
+     }
+ 
++    override fun onCheckIsTextEditor(): Boolean =
++        !hasHardwareQwertyKeyboard() || manualSoftImeEnabled
++
+     override fun onCreateInputConnection(outAttrs: EditorInfo?): InputConnection? {
++        if (hasHardwareQwertyKeyboard() && !manualSoftImeEnabled) {
++            outAttrs?.inputType = InputType.TYPE_NULL
++            return null
++        }
+         val inputConnection = super.onCreateInputConnection(outAttrs)
+         if (outAttrs != null) {
+             outAttrs.inputType =
+-                InputType.TYPE_CLASS_TEXT or
+-                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+-                    InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+-            outAttrs.imeOptions = EditorInfo.IME_FLAG_FORCE_ASCII
++                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
++            outAttrs.imeOptions =
++                (outAttrs.imeOptions and EditorInfo.IME_FLAG_FORCE_ASCII.inv()) or
++                    EditorInfo.IME_FLAG_NO_FULLSCREEN or
++                    EditorInfo.IME_FLAG_NO_EXTRACT_UI
+         }
+         return inputConnection
+     }
+diff --git a/android/TerminalApp/jni/linux_hwc_jni.cpp b/android/TerminalApp/jni/linux_hwc_jni.cpp
+index 77a4e8e..d030390 100644
+--- a/android/TerminalApp/jni/linux_hwc_jni.cpp
++++ b/android/TerminalApp/jni/linux_hwc_jni.cpp
+@@ -18,6 +18,7 @@
+ #include <sys/eventfd.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/system_properties.h>
+ #include <sys/un.h>
+ #include <time.h>
+@@ -67,8 +68,8 @@ constexpr uint16_t kTypeUnlockedKeyMouse = 6;
+ constexpr uint16_t kTypePresentFrame = 101;
+ constexpr uint16_t kTypeClipboardNotify = 102;
+ 
+-constexpr uint64_t kVsyncIdlePauseNs = 500000000ULL;      // 500ms
+-constexpr uint64_t kFrameRateVoteDropNs = 1000000000ULL;  // 1000ms
++constexpr uint64_t kVsyncIdlePauseNs = 5000000000ULL;     // 5000ms
++constexpr uint64_t kFrameRateVoteDropNs = 8000000000ULL;  // 8000ms
+ constexpr size_t kVsyncShmSize = 4096;
+ constexpr size_t kMaxPayloadBytes = 4u * 1024u * 1024u;
+ constexpr int kMaxAncillaryFds = 8;
+@@ -392,6 +393,9 @@ struct SurfaceControlHolder {
+     int32_t dst_h = kHeight;
+     int32_t active_slot = -1;
+     bool voted_144 = false;
++    bool static_props_applied = false;
++    int32_t applied_dst_w = -1;
++    int32_t applied_dst_h = -1;
+ 
+     ~SurfaceControlHolder() {
+         if (sc) {
+@@ -417,18 +421,23 @@ struct OnCompleteCtx {
+ class HwcClient : public std::enable_shared_from_this<HwcClient> {
+ public:
+     HwcClient(JavaVM* jvm, jobject callback_global_ref, jmethodID on_clip_mid,
+-              jmethodID on_hotkey_mid, std::string display_sock_path,
+-              std::string input_sock_path)
++              jmethodID on_hotkey_mid, jmethodID on_display_connected_mid,
++              std::string display_sock_path, std::string input_sock_path)
+         : jvm_(jvm),
+           callback_ref_(callback_global_ref),
+           on_clip_mid_(on_clip_mid),
+           on_hotkey_mid_(on_hotkey_mid),
++          on_display_connected_mid_(on_display_connected_mid),
+           display_sock_path_(std::move(display_sock_path)),
+           input_sock_path_(std::move(input_sock_path)) {}
+ 
+     ~HwcClient() {
+         Stop();
+         ReleaseSwapchain();
++        if (!wake_sock_path_.empty()) {
++            unlink(wake_sock_path_.c_str());
++        }
++        CloseFdSafe(&wake_sock_fd_);
+         CloseFdSafe(&vsync_eventfd_);
+         if (vsync_shm_ != nullptr && vsync_shm_ != MAP_FAILED) {
+             munmap(vsync_shm_, kVsyncShmSize);
+@@ -479,9 +488,47 @@ public:
+         if (!AllocateSwapchain()) {
+             return false;
+         }
++        SetupWakeSocket();
+         return true;
+     }
+ 
++    static std::string DeriveWakeSockPath(const std::string& display_sock_path) {
++        const size_t slash = display_sock_path.find_last_of('/');
++        if (slash == std::string::npos) {
++            return "wake.sock";
++        }
++        return display_sock_path.substr(0, slash + 1) + "wake.sock";
++    }
++
++    void SetupWakeSocket() {
++        wake_sock_path_ = DeriveWakeSockPath(display_sock_path_);
++        if (wake_sock_path_.empty() || wake_sock_path_.size() >= sizeof(sockaddr_un::sun_path)) {
++            ALOGW("Invalid wake.sock path: %s", wake_sock_path_.c_str());
++            return;
++        }
++        int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++        if (fd < 0) {
++            ALOGW("socket(wake.sock) failed: %s", strerror(errno));
++            return;
++        }
++        unlink(wake_sock_path_.c_str());
++        sockaddr_un addr{};
++        addr.sun_family = AF_UNIX;
++        memcpy(addr.sun_path, wake_sock_path_.data(), wake_sock_path_.size());
++        socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
++                                               wake_sock_path_.size() + 1);
++        if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), len) != 0) {
++            ALOGW("bind(%s) failed: %s", wake_sock_path_.c_str(), strerror(errno));
++            close(fd);
++            return;
++        }
++        if (chmod(wake_sock_path_.c_str(), 0666) != 0) {
++            ALOGW("chmod(%s, 0666) deferred: %s", wake_sock_path_.c_str(), strerror(errno));
++        }
++        wake_sock_fd_ = fd;
++        ALOGI("Listening for wake datagrams at %s", wake_sock_path_.c_str());
++    }
++
+     void Start() {
+         if (running_.exchange(true)) {
+             return;
+@@ -584,7 +631,18 @@ public:
+             ASurfaceTransaction_delete(tx);
+         }
+ 
++        bool apply_vote = false;
++        if (new_holder && new_holder->sc && visible_.load(std::memory_order_acquire)) {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (sc_holder_ == new_holder && !new_holder->voted_144) {
++                new_holder->voted_144 = true;
++                apply_vote = true;
++            }
++        }
+         UpdateVsyncVisibilityLocked();
++        if (apply_vote) {
++            ApplySurfaceFrameRateVote(new_holder, 144.0f);
++        }
+         if (new_holder) {
+             WakeVsync();
+         }
+@@ -602,6 +660,8 @@ public:
+             }
+             sc_holder_->dst_w = width;
+             sc_holder_->dst_h = height;
++            sc_holder_->applied_dst_w = -1;
++            sc_holder_->applied_dst_h = -1;
+             if (sc_holder_->active_slot < 0) {
+                 return;
+             }
+@@ -616,43 +676,108 @@ public:
+         WakeVsync();
+     }
+ 
++    void ApplySurfaceFrameRateVote(const std::shared_ptr<SurfaceControlHolder>& holder,
++                                   float frame_rate) {
++        if (!holder || !holder->sc) {
++            return;
++        }
++        ASurfaceTransaction* tx = ASurfaceTransaction_create();
++        ASurfaceTransaction_setFrameRate(tx, holder->sc, frame_rate,
++                                         ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
++        ASurfaceTransaction_apply(tx);
++        ASurfaceTransaction_delete(tx);
++    }
++
+     void SetVisible(bool visible) {
+         visible_.store(visible, std::memory_order_release);
++        std::shared_ptr<SurfaceControlHolder> holder;
++        float target_fps = 0.0f;
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (sc_holder_ && sc_holder_->sc) {
++                if (visible && !sc_holder_->voted_144) {
++                    sc_holder_->voted_144 = true;
++                    holder = sc_holder_;
++                    target_fps = 144.0f;
++                } else if (!visible && sc_holder_->voted_144) {
++                    sc_holder_->voted_144 = false;
++                    holder = sc_holder_;
++                    target_fps = 0.0f;
++                }
++            }
++        }
+         UpdateVsyncVisibilityLocked();
++        if (holder) {
++            ApplySurfaceFrameRateVote(holder, target_fps);
++        }
+         if (visible) {
+             WakeVsync();
+         }
+     }
+ 
+-    void WakeVsync() {
+-        last_activity_ns_.store(MonotonicNowNs(), std::memory_order_release);
++    void EnsureFrameRateVote144() {
++        if (!visible_.load(std::memory_order_acquire) ||
++            !display_connected_.load(std::memory_order_acquire)) {
++            return;
++        }
++        std::shared_ptr<SurfaceControlHolder> holder;
++        {
++            std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (sc_holder_ && sc_holder_->sc && !sc_holder_->voted_144) {
++                sc_holder_->voted_144 = true;
++                holder = sc_holder_;
++            }
++        }
++        ApplySurfaceFrameRateVote(holder, 144.0f);
++    }
++
++    void OnActivityWake(bool wake_looper) {
++        const uint64_t now = MonotonicNowNs();
++        last_activity_ns_.store(now, std::memory_order_release);
++        EnsureFrameRateVote144();
+         if (vsync_eventfd_ >= 0 && vsync_shm_ &&
+             vsync_shm_->display_visible.load(std::memory_order_acquire) != 0) {
+-            vsync_shm_->frame_time_ns.store(MonotonicNowNs(), std::memory_order_release);
++            vsync_shm_->frame_time_ns.store(now, std::memory_order_release);
+             uint64_t one = 1;
+             ssize_t ignored = write(vsync_eventfd_, &one, sizeof(one));
+             (void)ignored;
+         }
+-        std::lock_guard<std::mutex> lk(looper_mutex_);
+-        if (looper_) {
+-            ALooper_wake(looper_);
++        if (wake_looper) {
++            std::lock_guard<std::mutex> lk(looper_mutex_);
++            if (looper_) {
++                ALooper_wake(looper_);
++            }
++        }
++    }
++
++    static int OnWakeSocketEvent(int fd, int events, void* data) {
++        uint8_t buf[256];
++        while (recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
++        }
++        auto* self = static_cast<HwcClient*>(data);
++        if (self && (events & ALOOPER_EVENT_INPUT) &&
++            self->running_.load(std::memory_order_acquire)) {
++            self->OnActivityWake(false);
+         }
++        return 1;
+     }
+ 
++    void WakeVsync() { OnActivityWake(true); }
++
+     void SetShortcutGrabEnabled(bool enabled) {
+         grab_enabled_.store(enabled ? 1 : 0, std::memory_order_release);
+         SendMuxGrabState();
+     }
+ 
+     bool SendTouchEvent(uint32_t action, int32_t pointer_id, float x_norm, float y_norm,
+-                        uint64_t time_ns) {
++                        uint64_t /*time_ns*/) {
+         WakeVsync();
+         ShwcTouchEvent ev{
+                 .action = action,
+                 .pointer_id = pointer_id,
+                 .x_norm = x_norm,
+                 .y_norm = y_norm,
+-                .time_ns = time_ns,
++                .time_ns = MonotonicNowNs(),
+         };
+         return SendDisplayPacket(kTypeTouchEvent, &ev, sizeof(ev), nullptr, 0);
+     }
+@@ -894,6 +1019,8 @@ private:
+         int32_t dst_w = kWidth;
+         int32_t dst_h = kHeight;
+         bool need_vote_144 = false;
++        bool need_static_props = false;
++        bool need_geometry = false;
+         {
+             std::lock_guard<std::mutex> lk(surface_mutex_);
+             if (visible_.load(std::memory_order_acquire) && sc_holder_ && sc_holder_->sc) {
+@@ -906,6 +1033,13 @@ private:
+                     holder->voted_144 = true;
+                     need_vote_144 = true;
+                 }
++                need_static_props = !holder->static_props_applied;
++                need_geometry = need_static_props ||
++                                holder->applied_dst_w != dst_w ||
++                                holder->applied_dst_h != dst_h;
++                holder->static_props_applied = true;
++                holder->applied_dst_w = dst_w;
++                holder->applied_dst_h = dst_h;
+             }
+         }
+ 
+@@ -916,14 +1050,19 @@ private:
+         }
+ 
+         ASurfaceTransaction* tx = ASurfaceTransaction_create();
+-        ASurfaceTransaction_setVisibility(tx, holder->sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+-        ASurfaceTransaction_setBufferTransparency(tx, holder->sc,
+-                                                  ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+-        ASurfaceTransaction_setBufferDataSpace(tx, holder->sc, ADATASPACE_SRGB);
++        if (need_static_props) {
++            ASurfaceTransaction_setVisibility(tx, holder->sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
++            ASurfaceTransaction_setBufferTransparency(tx, holder->sc,
++                                                      ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
++            ASurfaceTransaction_setBufferDataSpace(tx, holder->sc, ADATASPACE_SRGB);
++        }
+ 
+-        ARect src{0, 0, static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)};
+-        ARect dst{0, 0, dst_w, dst_h};
+-        ASurfaceTransaction_setGeometry(tx, holder->sc, src, dst, ANATIVEWINDOW_TRANSFORM_IDENTITY);
++        if (need_geometry) {
++            ARect src{0, 0, static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)};
++            ARect dst{0, 0, dst_w, dst_h};
++            ASurfaceTransaction_setGeometry(tx, holder->sc, src, dst,
++                                            ANATIVEWINDOW_TRANSFORM_IDENTITY);
++        }
+         ASurfaceTransaction_setBuffer(tx, holder->sc, slots_[pkt.slot_index].ahb, render_fence_fd);
+         // ASurfaceTransaction_setBuffer takes ownership of render_fence_fd.
+ 
+@@ -962,22 +1101,32 @@ private:
+     }
+ 
+     void DropFrameRateVoteIfIdle() {
++        if (visible_.load(std::memory_order_acquire)) {
++            return;
++        }
++        const uint64_t now = MonotonicNowNs();
++        const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
++        if (now <= last_act || (now - last_act) < kFrameRateVoteDropNs) {
++            return;
++        }
+         std::shared_ptr<SurfaceControlHolder> holder;
+         {
+             std::lock_guard<std::mutex> lk(surface_mutex_);
++            if (visible_.load(std::memory_order_acquire)) {
++                return;
++            }
++            const uint64_t recheck_act = last_activity_ns_.load(std::memory_order_acquire);
++            const uint64_t recheck_now = MonotonicNowNs();
++            if (recheck_now <= recheck_act ||
++                (recheck_now - recheck_act) < kFrameRateVoteDropNs) {
++                return;
++            }
+             if (sc_holder_ && sc_holder_->sc && sc_holder_->voted_144) {
+                 sc_holder_->voted_144 = false;
+                 holder = sc_holder_;
+             }
+         }
+-        if (!holder) {
+-            return;
+-        }
+-        ASurfaceTransaction* tx = ASurfaceTransaction_create();
+-        ASurfaceTransaction_setFrameRate(tx, holder->sc, 0.0f,
+-                                         ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+-        ASurfaceTransaction_apply(tx);
+-        ASurfaceTransaction_delete(tx);
++        ApplySurfaceFrameRateVote(holder, 0.0f);
+     }
+ 
+     void NotifyClipboardJava(const std::vector<uint8_t>& bytes) {
+@@ -1009,6 +1158,17 @@ private:
+         }
+     }
+ 
++    void NotifyDisplayConnectedJava() {
++        if (!jvm_ || !callback_ref_ || !on_display_connected_mid_) return;
++        JniEnvScope scope(jvm_);
++        JNIEnv* env = scope.env();
++        if (!env) return;
++        env->CallVoidMethod(callback_ref_, on_display_connected_mid_);
++        if (env->ExceptionCheck()) {
++            env->ExceptionClear();
++        }
++    }
++
+     bool WaitBackoff(int* backoff_ms, int min_ms, int max_ms, bool healthy_session) {
+         if (healthy_session) {
+             *backoff_ms = min_ms;
+@@ -1062,9 +1222,11 @@ private:
+                 std::lock_guard<std::mutex> lk(surface_mutex_);
+                 if (sc_holder_) {
+                     sc_holder_->active_slot = -1;
++                    sc_holder_->voted_144 = false;
+                 }
+             }
+             WakeVsync();
++            NotifyDisplayConnectedJava();
+ 
+             while (running_.load(std::memory_order_acquire)) {
+                 ShwcMsgHeader hdr{};
+@@ -1249,8 +1411,9 @@ private:
+             }
+         }
+ 
+-        uint64_t now = MonotonicNowNs();
+-        uint64_t idle_ns = now - last_activity_ns_.load(std::memory_order_acquire);
++        const uint64_t now = MonotonicNowNs();
++        const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
++        const uint64_t idle_ns = (now > last_act) ? (now - last_act) : 0ULL;
+         if (vis && display_connected_.load(std::memory_order_acquire) &&
+             idle_ns <= kVsyncIdlePauseNs && choreographer_) {
+             AChoreographer_postFrameCallback64(choreographer_, &HwcClient::OnChoreographerFrame,
+@@ -1266,6 +1429,10 @@ private:
+             std::lock_guard<std::mutex> lk(looper_mutex_);
+             looper_ = looper;
+         }
++        if (looper && wake_sock_fd_ >= 0) {
++            ALooper_addFd(looper, wake_sock_fd_, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT,
++                          &HwcClient::OnWakeSocketEvent, this);
++        }
+         choreographer_ = AChoreographer_getInstance();
+         if (choreographer_) {
+             AChoreographer_registerRefreshRateCallback(choreographer_,
+@@ -1275,8 +1442,9 @@ private:
+         while (running_.load(std::memory_order_acquire)) {
+             bool vis = (vsync_shm_ &&
+                         vsync_shm_->display_visible.load(std::memory_order_acquire) != 0);
+-            uint64_t now = MonotonicNowNs();
+-            uint64_t idle_ns = now - last_activity_ns_.load(std::memory_order_acquire);
++            const uint64_t now = MonotonicNowNs();
++            const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
++            const uint64_t idle_ns = (now > last_act) ? (now - last_act) : 0ULL;
+ 
+             if (vis && display_connected_.load(std::memory_order_acquire) && choreographer_ &&
+                 idle_ns <= kVsyncIdlePauseNs && !choreo_armed_.exchange(true)) {
+@@ -1284,18 +1452,19 @@ private:
+                                                    &HwcClient::OnChoreographerFrame, this);
+             }
+ 
+-            if (idle_ns >= kFrameRateVoteDropNs) {
++            const bool is_visible = visible_.load(std::memory_order_acquire);
++            if (!is_visible && idle_ns >= kFrameRateVoteDropNs) {
+                 DropFrameRateVoteIfIdle();
+             }
+ 
+             int timeout_ms = -1;
+             if (choreo_armed_.load(std::memory_order_acquire)) {
+                 timeout_ms = 250;
+-            } else {
++            } else if (!is_visible) {
+                 bool has_vote = false;
+                 {
+                     std::lock_guard<std::mutex> lk(surface_mutex_);
+-                    has_vote = (sc_holder_ && sc_holder_->voted_144);
++                    has_vote = (sc_holder_ && sc_holder_->sc && sc_holder_->voted_144);
+                 }
+                 if (has_vote && idle_ns < kFrameRateVoteDropNs) {
+                     uint64_t rem_ms = (kFrameRateVoteDropNs - idle_ns) / 1000000ULL + 10ULL;
+@@ -1306,6 +1475,9 @@ private:
+             ALooper_pollOnce(timeout_ms, nullptr, nullptr, nullptr);
+         }
+ 
++        if (looper && wake_sock_fd_ >= 0) {
++            ALooper_removeFd(looper, wake_sock_fd_);
++        }
+         if (choreographer_) {
+             AChoreographer_unregisterRefreshRateCallback(choreographer_,
+                                                          &HwcClient::OnRefreshRateChanged, this);
+@@ -1321,12 +1493,15 @@ private:
+     jobject callback_ref_ = nullptr;
+     jmethodID on_clip_mid_ = nullptr;
+     jmethodID on_hotkey_mid_ = nullptr;
++    jmethodID on_display_connected_mid_ = nullptr;
+     std::string display_sock_path_;
+     std::string input_sock_path_;
++    std::string wake_sock_path_;
+ 
+     int quit_eventfd_ = -1;
+     int vsync_shm_fd_ = -1;
+     int vsync_eventfd_ = -1;
++    int wake_sock_fd_ = -1;
+     ShwcVsyncShm* vsync_shm_ = nullptr;
+ 
+     SwapchainSlot slots_[kSlotCount];
+@@ -1393,8 +1568,9 @@ Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeCreate(
+     jclass cls = env->GetObjectClass(callback_obj);
+     jmethodID on_clip = env->GetMethodID(cls, "onNativeClipboardNotify", "([B)V");
+     jmethodID on_hotkey = env->GetMethodID(cls, "onNativeHotkey", "(I)V");
++    jmethodID on_disp_conn = env->GetMethodID(cls, "onNativeDisplayConnected", "()V");
+     env->DeleteLocalRef(cls);
+-    if (!on_clip || !on_hotkey) {
++    if (!on_clip || !on_hotkey || !on_disp_conn) {
+         if (env->ExceptionCheck()) env->ExceptionClear();
+         return 0;
+     }
+@@ -1403,7 +1579,7 @@ Java_com_android_virtualization_terminal_LocalLinuxHwcClient_nativeCreate(
+         return 0;
+     }
+ 
+-    auto client = std::make_shared<HwcClient>(jvm, global_ref, on_clip, on_hotkey,
++    auto client = std::make_shared<HwcClient>(jvm, global_ref, on_clip, on_hotkey, on_disp_conn,
+                                               JStringToStd(env, display_sock_path),
+                                               JStringToStd(env, input_sock_path));
+     if (!client->InitResources()) {
+diff --git a/android/TerminalApp/res/layout/activity_display.xml b/android/TerminalApp/res/layout/activity_display.xml
+index 3393aae..ddbc0ab 100644
+--- a/android/TerminalApp/res/layout/activity_display.xml
++++ b/android/TerminalApp/res/layout/activity_display.xml
+@@ -74,7 +74,7 @@
+         app:layout_constraintBottom_toTopOf="@+id/display_activity_modifier_keys_container"
+         app:layout_constraintStart_toStartOf="parent"
+         app:layout_constraintEnd_toEndOf="parent"
+-        app:constraint_referenced_ids="fullscreen_button,keyboard_button,modifier_keys_button,pip_button,mouse_lock_button,shortcut_lock_button"
++        app:constraint_referenced_ids="fullscreen_button,keyboard_button,modifier_keys_button,pip_button,mouse_lock_button,restart_desktop_button,shortcut_lock_button"
+         app:flow_horizontalStyle="spread"
+         app:flow_wrapMode="chain" />
+ 
+@@ -118,6 +118,20 @@
+         android:visibility="gone"
+         app:icon="@drawable/ic_mouse_lock" />
+ 
++    <com.google.android.material.button.MaterialButton
++        android:id="@+id/restart_desktop_button"
++        style="@style/Widget.Material3.Button.OutlinedButton.Icon"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:minHeight="40dp"
++        android:paddingHorizontal="12dp"
++        android:text="@string/restart_desktop"
++        android:textSize="12sp"
++        android:contentDescription="@string/restart_desktop_desc"
++        android:visibility="gone"
++        app:icon="@drawable/baseline_settings_backup_restore_24"
++        app:iconPadding="6dp" />
++
+     <ImageButton
+         android:id="@+id/shortcut_lock_button"
+         android:layout_width="48dp"
+diff --git a/android/TerminalApp/res/layout/activity_headless.xml b/android/TerminalApp/res/layout/activity_headless.xml
+index b4c013f..2fd9333 100644
+--- a/android/TerminalApp/res/layout/activity_headless.xml
++++ b/android/TerminalApp/res/layout/activity_headless.xml
+@@ -65,7 +65,28 @@
+         android:layout_height="wrap_content"
+         android:layout_alignParentTop="true"
+         android:layout_alignParentEnd="true"
++        android:gravity="center_vertical"
+         android:orientation="horizontal">
++        <Button
++            android:id="@+id/toggle_keyboard_button"
++            style="?attr/materialIconButtonStyle"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:contentDescription="@string/toggle_keyboard_button_desc"
++            app:icon="@drawable/ic_keyboard" />
++        <com.google.android.material.button.MaterialButton
++            android:id="@+id/restart_desktop_button"
++            style="@style/Widget.Material3.Button.OutlinedButton.Icon"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:minHeight="40dp"
++            android:paddingHorizontal="10dp"
++            android:text="@string/restart_desktop"
++            android:textSize="12sp"
++            android:contentDescription="@string/restart_desktop_desc"
++            android:visibility="gone"
++            app:icon="@drawable/baseline_settings_backup_restore_24"
++            app:iconPadding="4dp" />
+         <Button
+             android:id="@+id/settings_button"
+             style="?attr/materialIconButtonStyle"
+diff --git a/android/TerminalApp/res/values-zh-rCN/strings.xml b/android/TerminalApp/res/values-zh-rCN/strings.xml
+index ce8cb6e..a6803de 100644
+--- a/android/TerminalApp/res/values-zh-rCN/strings.xml
++++ b/android/TerminalApp/res/values-zh-rCN/strings.xml
+@@ -104,4 +104,10 @@
+     <string name="settings_graphics_acceleration_software_renderer" msgid="7443233826862412750">"软件渲染程序"</string>
+     <string name="settings_graphics_acceleration_hardware_renderer" msgid="7414936498621308937">"GPU 加速的渲染程序"</string>
+     <string name="shortcut_lock_button_desc">切换 Linux 快捷键锁定</string>
++    <string name="toggle_keyboard_button_desc">切换软键盘</string>
++    <string name="restart_desktop">重启桌面</string>
++    <string name="restart_desktop_desc">重启 Linux 桌面</string>
++    <string name="restart_desktop_in_progress">正在重启桌面…</string>
++    <string name="restart_desktop_success">桌面已重启</string>
++    <string name="restart_desktop_failed">重启桌面失败：<xliff:g id="error">%1$s</xliff:g></string>
+ </resources>
+diff --git a/android/TerminalApp/res/values/strings.xml b/android/TerminalApp/res/values/strings.xml
+index 3e211b7..16804aa 100644
+--- a/android/TerminalApp/res/values/strings.xml
++++ b/android/TerminalApp/res/values/strings.xml
+@@ -213,4 +213,16 @@
+ 
+     <!-- Content description for shortcut lock toolbar button [CHAR LIMIT=none] -->
+     <string name="shortcut_lock_button_desc">Toggle Linux shortcut lock</string>
++    <!-- Content description for toggling the soft keyboard in Terminal [CHAR LIMIT=none] -->
++    <string name="toggle_keyboard_button_desc">Toggle soft keyboard</string>
++    <!-- Button label to restart the local Linux desktop compositor and shell [CHAR LIMIT=24] -->
++    <string name="restart_desktop">Restart Desktop</string>
++    <!-- Content description for restarting the local Linux desktop [CHAR LIMIT=none] -->
++    <string name="restart_desktop_desc">Restart Linux desktop</string>
++    <!-- Status message shown while restarting the Linux desktop [CHAR LIMIT=none] -->
++    <string name="restart_desktop_in_progress">Restarting Linux desktop…</string>
++    <!-- Status message shown after the Linux desktop finishes restarting [CHAR LIMIT=none] -->
++    <string name="restart_desktop_success">Linux desktop restarted</string>
++    <!-- Error toast shown if restarting the Linux desktop failed [CHAR LIMIT=none] -->
++    <string name="restart_desktop_failed">Failed to restart desktop: <xliff:g id="error" example="timeout">%1$s</xliff:g></string>
+ </resources>

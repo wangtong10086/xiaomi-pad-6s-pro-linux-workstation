@@ -1,0 +1,22 @@
+#
+# Copyright (C) 2025 The LineageOS Project
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+
+on boot
+    write /sys/class/leds/red/brightness 0
+    write /sys/class/leds/green/brightness 0
+    write /sys/class/leds/blue/brightness 0
+
+service privacy_policy /system/bin/apply_privacy_policy.sh
+    user root
+    group root system
+    seclabel u:r:su:s0
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start privacy_policy
+
+

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Copyright (C) 2025-2026 The LineageOS Project
+    SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Disable LIGHTS_BATTERY_LED (64) in Lineage SDK -->
+    <integer name="config_deviceLightCapabilities">191</integer>
+
+    <!-- Tablet has no hardware button or keyboard backlights -->
+    <integer name="config_deviceSupportsButtonBrightnessControl">0</integer>
+    <integer name="config_deviceSupportsKeyboardBrightnessControl">0</integer>
+    <item name="config_buttonBrightnessSettingDefaultFloat" format="float" type="dimen">0.0</item>
+    <item name="config_keyboardBrightnessSettingDefaultFloat" format="float" type="dimen">0.0</item>
+</resources>

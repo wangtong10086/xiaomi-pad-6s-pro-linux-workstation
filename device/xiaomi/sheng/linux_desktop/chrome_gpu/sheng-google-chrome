@@ -1,0 +1,335 @@
+#!/bin/bash
+# Chrome GPU/Wayland launcher wrapper for Debian chroot on Xiaomi Pad 6S Pro (sheng).
+# Ensures Turnip ANGLE-Vulkan + Qualcomm Iris3 VA-API + Wayland KWin HWC env and merges chrome-flags.conf.
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d /tmp/xdg-runtime-droid ]; then
+    export XDG_RUNTIME_DIR="/tmp/xdg-runtime-droid"
+fi
+
+_sheng_backend="${SHENG_DESKTOP_BACKEND:-}"
+if [ -z "${_sheng_backend}" ] && [ -r /etc/sheng-desktop-backend ]; then
+    _sheng_backend="$(tr -d ' \t\r\n' </etc/sheng-desktop-backend 2>/dev/null || true)"
+fi
+_sheng_backend="${_sheng_backend:-wayland-hwc}"
+
+WAYLAND_ACTIVE=0
+if [ "${_sheng_backend}" != "x11-vnc" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/wayland-0" ]; then
+    WAYLAND_ACTIVE=1
+fi
+unset _sheng_backend
+
+if [ "${WAYLAND_ACTIVE}" -eq 1 ]; then
+    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+    export DISPLAY="${DISPLAY:-:0}"
+    export XDG_SESSION_TYPE=wayland
+    export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-KDE}"
+    export ENABLE_SHENG_DRM_LAYER=1
+    export SHENG_VK_DMABUF_WSI="${SHENG_VK_DMABUF_WSI:-1}"
+    export MESA_LOADER_DRIVER_OVERRIDE=zink
+    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/freedreno_icd.json
+    export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-2G}"
+    export NO_AT_BRIDGE=1
+    if [ -r /usr/local/lib/libShengDrmSyncFix.so ]; then
+        case ":${LD_PRELOAD:-}:" in
+            *:/usr/local/lib/libShengDrmSyncFix.so:*) ;;
+            *) export LD_PRELOAD="/usr/local/lib/libShengDrmSyncFix.so${LD_PRELOAD:+:${LD_PRELOAD}}" ;;
+        esac
+    fi
+    unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER
+
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+    fi
+
+    if [ -z "${XAUTHORITY:-}" ]; then
+        _newest_xauth=""
+        for _xf in "${XDG_RUNTIME_DIR}"/xauth_*; do
+            if [ ! -r "${_xf}" ] || [ ! -f "${_xf}" ]; then
+                continue
+            fi
+            if [ -z "${_newest_xauth}" ] || [ "${_xf}" -nt "${_newest_xauth}" ]; then
+                _newest_xauth="${_xf}"
+            fi
+        done
+        if [ -n "${_newest_xauth}" ]; then
+            export XAUTHORITY="${_newest_xauth}"
+        fi
+        unset _newest_xauth _xf
+    fi
+fi
+
+# Split a flags.conf line into _LINE_TOKENS without eval, preserving quoted values
+# and ignoring blank lines or unquoted # comments.
+parse_conf_line() {
+    local line="$1"
+    local len=${#line}
+    local i=0 ch next
+    local tok="" has_tok=0 in_sq=0 in_dq=0
+
+    _LINE_TOKENS=()
+    while [ "${i}" -lt "${len}" ]; do
+        ch="${line:i:1}"
+        if [ "${in_sq}" -eq 1 ]; then
+            if [ "${ch}" = "'" ]; then
+                in_sq=0
+            else
+                tok+="${ch}"
+            fi
+        elif [ "${in_dq}" -eq 1 ]; then
+            if [ "${ch}" = '"' ]; then
+                in_dq=0
+            elif [ "${ch}" = "\\" ] && [ $((i + 1)) -lt "${len}" ]; then
+                next="${line:i+1:1}"
+                if [ "${next}" = '"' ] || [ "${next}" = "\\" ]; then
+                    tok+="${next}"
+                    i=$((i + 1))
+                else
+                    tok+="${ch}"
+                fi
+            else
+                tok+="${ch}"
+            fi
+        else
+            case "${ch}" in
+                [[:space:]])
+                    if [ "${has_tok}" -eq 1 ]; then
+                        _LINE_TOKENS+=("${tok}")
+                        tok=""
+                        has_tok=0
+                    fi
+                    ;;
+                "'")
+                    in_sq=1
+                    has_tok=1
+                    ;;
+                '"')
+                    in_dq=1
+                    has_tok=1
+                    ;;
+                "\\")
+                    if [ $((i + 1)) -lt "${len}" ]; then
+                        i=$((i + 1))
+                        tok+="${line:i:1}"
+                        has_tok=1
+                    fi
+                    ;;
+                '#')
+                    if [ "${has_tok}" -eq 0 ]; then
+                        break
+                    fi
+                    tok+="${ch}"
+                    ;;
+                *)
+                    tok+="${ch}"
+                    has_tok=1
+                    ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+
+    if [ "${has_tok}" -eq 1 ]; then
+        _LINE_TOKENS+=("${tok}")
+    fi
+}
+
+# Append comma-separated feature names into the named array without duplicates.
+add_disable_features_csv() {
+    local -n _adf_target="$1"
+    local csv="$2"
+    local _old_ifs="$IFS"
+    local item existing dup
+    local -a items=()
+
+    IFS=','
+    read -ra items <<< "${csv}"
+    IFS="$_old_ifs"
+
+    for item in "${items[@]}"; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        [ -n "${item}" ] || continue
+        dup=0
+        for existing in "${_adf_target[@]}"; do
+            if [ "${existing}" = "${item}" ]; then
+                dup=1
+                break
+            fi
+        done
+        if [ "${dup}" -eq 0 ]; then
+            _adf_target+=("${item}")
+        fi
+    done
+}
+
+join_by_comma() {
+    local -n _jbc_arr="$1"
+    local _old_ifs="$IFS"
+    IFS=','
+    _JOINED_CSV="${_jbc_arr[*]}"
+    IFS="$_old_ifs"
+}
+
+CONF_FILES=("/etc/sheng-chrome-flags.conf")
+_user_cfg_dir="${XDG_CONFIG_HOME:-}"
+if [ -z "${_user_cfg_dir}" ] && [ -n "${HOME:-}" ]; then
+    _user_cfg_dir="${HOME}/.config"
+fi
+if [ -n "${_user_cfg_dir}" ]; then
+    CONF_FILES+=("${_user_cfg_dir}/chrome-flags.conf")
+fi
+unset _user_cfg_dir
+
+CONF_ARGS=()
+CONF_ENABLE_FEATURES=()
+CONF_DISABLE_FEATURES=()
+HAS_OZONE_PLATFORM=0
+
+for _conf_file in "${CONF_FILES[@]}"; do
+    if [ ! -r "${_conf_file}" ] || [ ! -f "${_conf_file}" ]; then
+        continue
+    fi
+    while IFS= read -r _line || [ -n "${_line}" ]; do
+        _line="${_line%$'\r'}"
+        parse_conf_line "${_line}"
+        for _tok in "${_LINE_TOKENS[@]}"; do
+            case "${_tok}" in
+                --use-gl=*|--use-angle=*)
+                    continue
+                    ;;
+                --enable-features=*)
+                    add_disable_features_csv CONF_ENABLE_FEATURES "${_tok#--enable-features=}"
+                    continue
+                    ;;
+                --disable-features=*)
+                    add_disable_features_csv CONF_DISABLE_FEATURES "${_tok#--disable-features=}"
+                    continue
+                    ;;
+                --ozone-platform*)
+                    HAS_OZONE_PLATFORM=1
+                    CONF_ARGS+=("${_tok}")
+                    ;;
+                *)
+                    CONF_ARGS+=("${_tok}")
+                    ;;
+            esac
+        done
+    done < "${_conf_file}"
+done
+unset _conf_file _line _tok _LINE_TOKENS
+
+CLI_HEADLESS=0
+CLI_USE_GL=0
+CLI_ENABLE_FEATURES=()
+CLI_DISABLE_FEATURES=()
+PASS_CLI_ARGS=()
+_saw_double_dash=0
+
+for _arg in "$@"; do
+    if [ "${_saw_double_dash}" -eq 1 ]; then
+        PASS_CLI_ARGS+=("${_arg}")
+        continue
+    fi
+    case "${_arg}" in
+        --)
+            _saw_double_dash=1
+            PASS_CLI_ARGS+=("${_arg}")
+            ;;
+        --headless*)
+            CLI_HEADLESS=1
+            PASS_CLI_ARGS+=("${_arg}")
+            ;;
+        --use-gl=*)
+            CLI_USE_GL=1
+            PASS_CLI_ARGS+=("${_arg}")
+            ;;
+        --ozone-platform*)
+            HAS_OZONE_PLATFORM=1
+            PASS_CLI_ARGS+=("${_arg}")
+            ;;
+        --enable-features=*)
+            add_disable_features_csv CLI_ENABLE_FEATURES "${_arg#--enable-features=}"
+            ;;
+        --disable-features=*)
+            add_disable_features_csv CLI_DISABLE_FEATURES "${_arg#--disable-features=}"
+            ;;
+        *)
+            PASS_CLI_ARGS+=("${_arg}")
+            ;;
+    esac
+done
+unset _arg _saw_double_dash
+
+INJECTED_ARGS=()
+if [ "${CLI_HEADLESS}" -eq 0 ] && [ "${CLI_USE_GL}" -eq 0 ]; then
+    if [ "${WAYLAND_ACTIVE}" -eq 1 ] && [ "${HAS_OZONE_PLATFORM}" -eq 0 ]; then
+        INJECTED_ARGS+=(--ozone-platform=wayland)
+    fi
+
+    MERGED_ENABLE_FEATURES=(
+        "Vulkan"
+        "DefaultANGLEVulkan"
+        "VulkanFromANGLE"
+        "AcceleratedVideoDecodeLinuxGL"
+        "AcceleratedVideoDecodeLinuxZeroCopyGL"
+        "AcceleratedVideoEncoder"
+        "VaapiIgnoreDriverChecks"
+    )
+    if [ "${#CONF_ENABLE_FEATURES[@]}" -gt 0 ]; then
+        join_by_comma CONF_ENABLE_FEATURES
+        add_disable_features_csv MERGED_ENABLE_FEATURES "${_JOINED_CSV}"
+    fi
+    if [ "${#CLI_ENABLE_FEATURES[@]}" -gt 0 ]; then
+        join_by_comma CLI_ENABLE_FEATURES
+        add_disable_features_csv MERGED_ENABLE_FEATURES "${_JOINED_CSV}"
+    fi
+    _JOINED_EN_CSV=""
+    if [ "${#MERGED_ENABLE_FEATURES[@]}" -gt 0 ]; then
+        join_by_comma MERGED_ENABLE_FEATURES
+        _JOINED_EN_CSV="${_JOINED_CSV}"
+    fi
+
+    MERGED_DISABLE_FEATURES=()
+    if [ "${#CONF_DISABLE_FEATURES[@]}" -gt 0 ]; then
+        join_by_comma CONF_DISABLE_FEATURES
+        add_disable_features_csv MERGED_DISABLE_FEATURES "${_JOINED_CSV}"
+    fi
+    if [ "${#CLI_DISABLE_FEATURES[@]}" -gt 0 ]; then
+        join_by_comma CLI_DISABLE_FEATURES
+        add_disable_features_csv MERGED_DISABLE_FEATURES "${_JOINED_CSV}"
+    fi
+    _JOINED_DIS_CSV=""
+    if [ "${#MERGED_DISABLE_FEATURES[@]}" -gt 0 ]; then
+        join_by_comma MERGED_DISABLE_FEATURES
+        _JOINED_DIS_CSV="${_JOINED_CSV}"
+    fi
+
+    INJECTED_ARGS+=(
+        --disable-gpu-sandbox
+        --use-gl=angle
+        --use-angle=vulkan
+        --ignore-gpu-blocklist
+        --enable-gpu-rasterization
+        --enable-zero-copy
+        "--enable-features=${_JOINED_EN_CSV}"
+    )
+    if [ -n "${_JOINED_DIS_CSV}" ]; then
+        INJECTED_ARGS+=("--disable-features=${_JOINED_DIS_CSV}")
+    fi
+    unset _JOINED_CSV _JOINED_EN_CSV _JOINED_DIS_CSV
+
+    exec /opt/google/chrome/google-chrome "${INJECTED_ARGS[@]}" "${CONF_ARGS[@]}" "${PASS_CLI_ARGS[@]}"
+fi
+
+if [ "${#CONF_ENABLE_FEATURES[@]}" -gt 0 ]; then
+    join_by_comma CONF_ENABLE_FEATURES
+    CONF_ARGS+=("--enable-features=${_JOINED_CSV}")
+    unset _JOINED_CSV
+fi
+if [ "${#CONF_DISABLE_FEATURES[@]}" -gt 0 ]; then
+    join_by_comma CONF_DISABLE_FEATURES
+    CONF_ARGS+=("--disable-features=${_JOINED_CSV}")
+    unset _JOINED_CSV
+fi
+
+exec /opt/google/chrome/google-chrome "${INJECTED_ARGS[@]}" "${CONF_ARGS[@]}" "$@"

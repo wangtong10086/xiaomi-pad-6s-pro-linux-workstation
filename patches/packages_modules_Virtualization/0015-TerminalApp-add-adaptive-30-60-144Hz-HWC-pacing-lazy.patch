@@ -1,0 +1,1003 @@
+From 3ea2352943f6092039f3316494444c70d6859b4a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:36:53 +0800
+Subject: [PATCH 15/17] TerminalApp: add adaptive 30/60/144Hz HWC pacing, lazy
+ WebView, and AAudio 512 lead
+
+- Add 3-tier adaptive refresh rate in linux_hwc_jni.cpp (30Hz idle drop,
+  60Hz steady quiet cadence, instant 144Hz snap on touch/input/high-FPS;
+  external DP unchanged), remove broken per-frame ADPF Binder IPC, cut VSync
+  idle pause to 300ms / vote drop to 1000ms, add 16-slot BufferReleasePool,
+  skip SCM_RIGHTS on already-signaled fences, and trigger sysctrl perf_burst.
+- Lazy-load Chromium WebView in MainActivity/TerminalTabAdapter only when the
+  Web Terminal tab is opened (0 WebViews in Linux desktop mode).
+- Match linux_aaudio_jni.cpp start/steady lead thresholds to 512/48000 quantum.
+
+Change-Id: Ib7b3a729a94f33431f914f33af5813918961f2c4
+---
+ .../virtualization/terminal/MainActivity.kt   | 100 ++--
+ .../terminal/TerminalTabAdapter.kt            |   1 +
+ android/TerminalApp/jni/linux_aaudio_jni.cpp  |   8 +-
+ android/TerminalApp/jni/linux_hwc_jni.cpp     | 482 +++++++++++-------
+ .../res/layout/activity_headless.xml          |  45 ++
+ android/TerminalApp/res/values/strings.xml    |   8 +
+ 6 files changed, 409 insertions(+), 235 deletions(-)
+
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+index e78079d..47b67f4 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/MainActivity.kt
+@@ -99,6 +99,8 @@ public class MainActivity :
+     private lateinit var toggleKeyboardButton: Button
+     private lateinit var restartDesktopButton: Button
+     private lateinit var stopLinuxButton: Button
++    private var terminalLazyPlaceholder: View? = null
++    private var localDesktopMode = false
+     private var manualSoftImeEnabled = false
+     private var hardKeyboardImeAssistEnabled = false
+     private var isRestartingDesktop = false
+@@ -224,6 +226,7 @@ public class MainActivity :
+ 
+         val localDesktopSupported =
+             Flags.terminalGuiSupport() && !java.io.File("/dev/kvm").exists()
++        localDesktopMode = localDesktopSupported
+         restartDesktopButton.visibility = if (localDesktopSupported) View.VISIBLE else View.GONE
+         restartDesktopButton.setOnClickListener { triggerRestartDesktop() }
+         stopLinuxButton.visibility = if (localDesktopSupported) View.VISIBLE else View.GONE
+@@ -231,38 +234,40 @@ public class MainActivity :
+ 
+         updateSoftInputPolicy()
+ 
++        val openDisplayActivity = {
++            val intent = Intent(this, DisplayActivity::class.java)
++            intent.flags =
++                intent.flags or
++                    Intent.FLAG_ACTIVITY_NEW_TASK or
++                    Intent.FLAG_ACTIVITY_SINGLE_TOP
++            val currentDisplayId = display?.displayId ?: Display.DEFAULT_DISPLAY
++            val options =
++                ActivityOptions.makeBasic()
++                    .setLaunchDisplayId(currentDisplayId)
++                    .apply {
++                        setLaunchWindowingMode(
++                            WindowConfiguration.WINDOWING_MODE_FULLSCREEN
++                        )
++                    }
++            try {
++                this.startActivity(intent, options.toBundle())
++            } catch (e: SecurityException) {
++                Log.w(
++                    TAG,
++                    "Fullscreen launch option rejected on display $currentDisplayId, retrying",
++                    e,
++                )
++                val fallback =
++                    ActivityOptions.makeBasic().setLaunchDisplayId(currentDisplayId)
++                this.startActivity(intent, fallback.toBundle())
++            }
++        }
++
+         displayMenu?.also {
+             it.visibility = if (Flags.terminalGuiSupport()) View.VISIBLE else View.GONE
+             it.isEnabled = Flags.terminalGuiSupport() && !java.io.File("/dev/kvm").exists()
+             if (Flags.terminalGuiSupport()) {
+-                it.setOnClickListener {
+-                    val intent = Intent(this, DisplayActivity::class.java)
+-                    intent.flags =
+-                        intent.flags or
+-                            Intent.FLAG_ACTIVITY_NEW_TASK or
+-                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+-                    val currentDisplayId = display?.displayId ?: Display.DEFAULT_DISPLAY
+-                    val options =
+-                        ActivityOptions.makeBasic()
+-                            .setLaunchDisplayId(currentDisplayId)
+-                            .apply {
+-                                setLaunchWindowingMode(
+-                                    WindowConfiguration.WINDOWING_MODE_FULLSCREEN
+-                                )
+-                            }
+-                    try {
+-                        this.startActivity(intent, options.toBundle())
+-                    } catch (e: SecurityException) {
+-                        Log.w(
+-                            TAG,
+-                            "Fullscreen launch option rejected on display $currentDisplayId, retrying",
+-                            e,
+-                        )
+-                        val fallback =
+-                            ActivityOptions.makeBasic().setLaunchDisplayId(currentDisplayId)
+-                        this.startActivity(intent, fallback.toBundle())
+-                    }
+-                }
++                it.setOnClickListener { openDisplayActivity() }
+             }
+         }
+ 
+@@ -273,6 +278,13 @@ public class MainActivity :
+         viewPager.adapter = terminalTabAdapter
+         viewPager.isUserInputEnabled = false
+         viewPager.offscreenPageLimit = 2
++        terminalLazyPlaceholder = findViewById(R.id.terminal_lazy_placeholder)
++        findViewById<Button>(R.id.placeholder_open_desktop_button)?.setOnClickListener {
++            openDisplayActivity()
++        }
++        findViewById<Button>(R.id.placeholder_open_terminal_button)?.setOnClickListener {
++            addTerminalTab()
++        }
+ 
+         TabLayoutMediator(tabLayout, viewPager, false, false) { _: TabLayout.Tab?, _: Int -> }
+             .attach()
+@@ -280,8 +292,10 @@ public class MainActivity :
+         tabLayout.addOnTabSelectedListener(
+             object : TabLayout.OnTabSelectedListener {
+                 override fun onTabSelected(tab: TabLayout.Tab?) {
+-                    tab?.position?.let {
+-                        terminalViewModel.selectedTabViewId = terminalTabAdapter.tabs[it].id
++                    tab?.position?.let { pos ->
++                        if (pos in terminalTabAdapter.tabs.indices) {
++                            terminalViewModel.selectedTabViewId = terminalTabAdapter.tabs[pos].id
++                        }
+                     }
+                 }
+ 
+@@ -291,12 +305,22 @@ public class MainActivity :
+             }
+         )
+ 
+-        addTerminalTab()
++        if (localDesktopSupported) {
++            // Lazy-load Chromium WebView only when the user opens a Web Terminal tab,
++            // saving ~100-130 MB PSS when launching Linux Desktop (DisplayActivity).
++            terminalLazyPlaceholder?.visibility = View.VISIBLE
++            viewPager.visibility = View.GONE
++            tabAddButton?.isEnabled = true
++        } else {
++            addTerminalTab()
++        }
+ 
+         tabAddButton?.setOnClickListener { addTerminalTab() }
+     }
+ 
+     private fun addTerminalTab() {
++        terminalLazyPlaceholder?.visibility = View.GONE
++        viewPager.visibility = View.VISIBLE
+         val tab = tabLayout.newTab()
+         tab.setCustomView(R.layout.tabitem_terminal)
+         viewPager.offscreenPageLimit += 1
+@@ -311,12 +335,16 @@ public class MainActivity :
+     }
+ 
+     fun closeTab(tab: TabLayout.Tab) {
+-        if (terminalTabAdapter.tabs.size == 1) {
++        if (terminalTabAdapter.tabs.size == 1 && !localDesktopMode) {
+             finish()
+         }
+-        viewPager.offscreenPageLimit -= 1
++        viewPager.offscreenPageLimit = (viewPager.offscreenPageLimit - 1).coerceAtLeast(1)
+         terminalTabAdapter.deleteTab(tab.position)
+         tabLayout.removeTab(tab)
++        if (terminalTabAdapter.tabs.isEmpty() && localDesktopMode) {
++            viewPager.visibility = View.GONE
++            terminalLazyPlaceholder?.visibility = View.VISIBLE
++        }
+     }
+ 
+     private fun lockOrientationIfNecessary() {
+@@ -664,11 +692,17 @@ public class MainActivity :
+     override fun onVmStart() {
+         Log.i(TAG, "onVmStart()")
+         isVmRunning = true
++        if (localDesktopMode) {
++            bootCompleted.open()
++        }
+         runOnUiThread {
+             if (Flags.terminalGuiSupport()) {
+                 displayMenu?.visibility = View.VISIBLE
+                 displayMenu?.isEnabled = true
+             }
++            if (localDesktopMode) {
++                tabAddButton?.isEnabled = true
++            }
+         }
+     }
+ 
+diff --git a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabAdapter.kt b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabAdapter.kt
+index b7de7a6..f744b27 100644
+--- a/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabAdapter.kt
++++ b/android/TerminalApp/java/com/android/virtualization/terminal/TerminalTabAdapter.kt
+@@ -49,6 +49,7 @@ class TerminalTabAdapter(fragmentActivity: FragmentActivity) :
+     fun addTab(): String {
+         val id = UUID.randomUUID().toString()
+         tabs.add(TabMetadata(id))
++        notifyItemInserted(tabs.size - 1)
+         return id
+     }
+ 
+diff --git a/android/TerminalApp/jni/linux_aaudio_jni.cpp b/android/TerminalApp/jni/linux_aaudio_jni.cpp
+index e0de90b..b17071f 100644
+--- a/android/TerminalApp/jni/linux_aaudio_jni.cpp
++++ b/android/TerminalApp/jni/linux_aaudio_jni.cpp
+@@ -40,10 +40,10 @@ constexpr uint32_t kCapacityFrames = 8192;
+ constexpr size_t kHeaderBytes = 4096;
+ constexpr size_t kRingBytes = kCapacityFrames * kChannels * sizeof(float);  // 65536
+ constexpr size_t kTotalShmBytes = kHeaderBytes + kRingBytes;              // 69632
+-constexpr uint64_t kMaxStartLeadFrames = 1024;
+-constexpr uint64_t kTargetStartLeadFrames = 384;
+-constexpr uint64_t kMaxSteadyLeadFrames = 2048;
+-constexpr uint64_t kTrimSteadyLeadFrames = 512;
++constexpr uint64_t kMaxStartLeadFrames = 1536;
++constexpr uint64_t kTargetStartLeadFrames = 768;
++constexpr uint64_t kMaxSteadyLeadFrames = 2560;
++constexpr uint64_t kTrimSteadyLeadFrames = 1024;
+ 
+ struct ShwcAudioRingHeader {
+     uint32_t magic;
+diff --git a/android/TerminalApp/jni/linux_hwc_jni.cpp b/android/TerminalApp/jni/linux_hwc_jni.cpp
+index 592110e..dedfbc9 100644
+--- a/android/TerminalApp/jni/linux_hwc_jni.cpp
++++ b/android/TerminalApp/jni/linux_hwc_jni.cpp
+@@ -30,6 +30,7 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+@@ -78,8 +79,14 @@ constexpr uint16_t kTypeUnlockedKeyMouse = 6;
+ constexpr uint16_t kTypePresentFrame = 101;
+ constexpr uint16_t kTypeClipboardNotify = 102;
+ 
+-constexpr uint64_t kVsyncIdlePauseNs = 5000000000ULL;     // 5000ms
+-constexpr uint64_t kFrameRateVoteDropNs = 3000000000ULL;  // 3000ms adaptive drop to 30/60Hz when static
++constexpr uint64_t kVsyncIdlePauseNs = 300000000ULL;         // 300ms (still >7 frames slack at 24fps)
++constexpr uint64_t kFrameRateVoteDropNs = 1000000000ULL;     // 1000ms static idle -> drop to 0Hz vote
++constexpr uint64_t kInputHighHzHoldNs = 1200000000ULL;       // 1200ms peak-Hz hold after input
++constexpr uint64_t kLowFpsStepDownNs = 1200000000ULL;        // 1200ms steady <=62fps -> 60Hz vote
++constexpr uint64_t kHighFpsDtThresholdNs = 14500000ULL;      // <14.5ms (~69fps) -> instant peak Hz
++constexpr float kAdaptiveLowFps = 60.0f;
++constexpr uint64_t kPerfBurstPingIntervalNs = 300000000ULL;  // <=3.3Hz fire-and-forget burst ping
++constexpr size_t kBufferReleasePoolSize = 16;
+ constexpr size_t kVsyncShmSize = 4096;
+ constexpr size_t kMaxPayloadBytes = 4u * 1024u * 1024u;
+ constexpr int kMaxAncillaryFds = 8;
+@@ -639,12 +646,71 @@ struct SurfaceControlHolder {
+ };
+ 
+ class HwcClient;
++struct BufferReleasePool;
+ 
+ struct BufferReleaseCtx {
+     std::weak_ptr<HwcClient> client;
+     std::shared_ptr<Swapchain> swapchain;
++    std::shared_ptr<BufferReleasePool> pool;
+     uint64_t session_id = 0;
+     uint32_t slot_index = 0;
++    int pool_index = -1;
++};
++
++struct BufferReleasePool {
++    struct Entry {
++        std::atomic<bool> in_use{false};
++        BufferReleaseCtx ctx;
++    };
++    std::array<Entry, kBufferReleasePoolSize> entries;
++
++    static BufferReleaseCtx* Acquire(const std::shared_ptr<BufferReleasePool>& pool,
++                                     std::weak_ptr<HwcClient> client,
++                                     const std::shared_ptr<Swapchain>& sc,
++                                     uint64_t session_id, uint32_t slot_index) {
++        if (pool) {
++            for (size_t i = 0; i < pool->entries.size(); ++i) {
++                bool expected = false;
++                if (pool->entries[i].in_use.compare_exchange_strong(
++                            expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
++                    BufferReleaseCtx& c = pool->entries[i].ctx;
++                    c.client = std::move(client);
++                    c.swapchain = sc;
++                    c.pool = pool;
++                    c.session_id = session_id;
++                    c.slot_index = slot_index;
++                    c.pool_index = static_cast<int>(i);
++                    return &c;
++                }
++            }
++        }
++        auto* heap_ctx = new BufferReleaseCtx();
++        heap_ctx->client = std::move(client);
++        heap_ctx->swapchain = sc;
++        heap_ctx->session_id = session_id;
++        heap_ctx->slot_index = slot_index;
++        heap_ctx->pool_index = -1;
++        return heap_ctx;
++    }
++
++    static void Release(BufferReleaseCtx* ctx) {
++        if (!ctx) {
++            return;
++        }
++        if (ctx->pool_index >= 0 && ctx->pool) {
++            const int idx = ctx->pool_index;
++            std::shared_ptr<BufferReleasePool> keep_pool = std::move(ctx->pool);
++            ctx->client.reset();
++            ctx->swapchain.reset();
++            ctx->session_id = 0;
++            ctx->slot_index = 0;
++            ctx->pool_index = -1;
++            keep_pool->entries[static_cast<size_t>(idx)].in_use.store(false,
++                                                                      std::memory_order_release);
++        } else {
++            delete ctx;
++        }
++    }
+ };
+ 
+ struct OnCommitCtx {
+@@ -668,12 +734,17 @@ public:
+           input_sock_path_(std::move(input_sock_path)),
+           desired_cfg_(initial_cfg),
+           allow_fps_vote_(initial_cfg.allow_fps_vote),
+-          target_refresh_mhz_(initial_cfg.refresh_mhz) {}
++          target_refresh_mhz_(initial_cfg.refresh_mhz),
++          release_pool_(std::make_shared<BufferReleasePool>()) {}
+ 
+     ~HwcClient() {
+         Stop();
+         CloseAdpfSession();
+         active_swapchain_.reset();
++        {
++            std::lock_guard<std::mutex> lk(perf_sock_mutex_);
++            CloseFdSafe(&perf_sock_fd_);
++        }
+         if (!wake_sock_path_.empty()) {
+             unlink(wake_sock_path_.c_str());
+         }
+@@ -735,19 +806,21 @@ public:
+         }
+ 
+         SetupWakeSocket();
++        sysctrl_app_sock_path_ = DeriveSiblingSockPath(display_sock_path_, "sysctrl_app.sock");
+         return true;
+     }
+ 
+-    static std::string DeriveWakeSockPath(const std::string& display_sock_path) {
++    static std::string DeriveSiblingSockPath(const std::string& display_sock_path,
++                                             const char* filename) {
+         const size_t slash = display_sock_path.find_last_of('/');
+         if (slash == std::string::npos) {
+-            return "wake.sock";
++            return filename;
+         }
+-        return display_sock_path.substr(0, slash + 1) + "wake.sock";
++        return display_sock_path.substr(0, slash + 1) + filename;
+     }
+ 
+     void SetupWakeSocket() {
+-        wake_sock_path_ = DeriveWakeSockPath(display_sock_path_);
++        wake_sock_path_ = DeriveSiblingSockPath(display_sock_path_, "wake.sock");
+         if (wake_sock_path_.empty() || wake_sock_path_.size() >= sizeof(sockaddr_un::sun_path)) {
+             ALOGW("Invalid wake.sock path: %s", wake_sock_path_.c_str());
+             return;
+@@ -1011,15 +1084,22 @@ public:
+         if (!holder || !holder->sc) {
+             return;
+         }
++        const int8_t compat =
++                (frame_rate > 0.0f && frame_rate <= kAdaptiveLowFps + 1.0f)
++                        ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
++                        : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
+         ASurfaceTransaction* tx = ASurfaceTransaction_create();
+-        ASurfaceTransaction_setFrameRate(tx, holder->sc, frame_rate,
+-                                         ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
++        ASurfaceTransaction_setFrameRate(tx, holder->sc, frame_rate, compat);
+         ASurfaceTransaction_apply(tx);
+         ASurfaceTransaction_delete(tx);
+     }
+ 
+     void SetVisible(bool visible) {
+         visible_.store(visible, std::memory_order_release);
++        if (visible) {
++            adaptive_low_fps_.store(false, std::memory_order_release);
++            last_input_ns_.store(MonotonicNowNs(), std::memory_order_release);
++        }
+         std::shared_ptr<SurfaceControlHolder> holder;
+         float target_fps = 0.0f;
+         bool need_vote = false;
+@@ -1084,15 +1164,71 @@ public:
+         }
+     }
+ 
++    void MaybeNotifySysctrlPerfBurst(uint64_t now) {
++        if (!visible_.load(std::memory_order_acquire) || sysctrl_app_sock_path_.empty()) {
++            return;
++        }
++        uint64_t prev = last_perf_burst_ping_ns_.load(std::memory_order_acquire);
++        if (prev != 0 && now > prev && (now - prev) < kPerfBurstPingIntervalNs) {
++            return;
++        }
++        if (!last_perf_burst_ping_ns_.compare_exchange_strong(
++                    prev, now, std::memory_order_acq_rel, std::memory_order_relaxed)) {
++            return;
++        }
++        std::unique_lock<std::mutex> lk(perf_sock_mutex_, std::try_to_lock);
++        if (!lk.owns_lock()) {
++            return;
++        }
++        if (perf_sock_fd_ < 0) {
++            if (sysctrl_app_sock_path_.size() >= sizeof(sockaddr_un::sun_path)) {
++                return;
++            }
++            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++            if (fd < 0) {
++                return;
++            }
++            sockaddr_un addr{};
++            addr.sun_family = AF_UNIX;
++            memcpy(addr.sun_path, sysctrl_app_sock_path_.data(), sysctrl_app_sock_path_.size());
++            socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
++                                                   sysctrl_app_sock_path_.size() + 1);
++            if (connect(fd, reinterpret_cast<const sockaddr*>(&addr), len) != 0 &&
++                errno != EINPROGRESS) {
++                close(fd);
++                return;
++            }
++            perf_sock_fd_ = fd;
++        }
++        static constexpr char kBurstMsg[] =
++                "{\"id\":0,\"method\":\"perf_burst\",\"quiet\":true,\"params\":{\"durationMs\":800}}\n";
++        ssize_t n = send(perf_sock_fd_, kBurstMsg, sizeof(kBurstMsg) - 1,
++                         MSG_DONTWAIT | MSG_NOSIGNAL);
++        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINPROGRESS) {
++            CloseFdSafe(&perf_sock_fd_);
++        }
++    }
++
++    void MarkInputActivity(bool wake_looper) {
++        const uint64_t now = MonotonicNowNs();
++        last_input_ns_.store(now, std::memory_order_release);
++        last_activity_ns_.store(now, std::memory_order_release);
++        const bool was_low = adaptive_low_fps_.exchange(false, std::memory_order_acq_rel);
++        if (was_low || fps_vote_dropped_.load(std::memory_order_acquire)) {
++            EnsureFrameRateVote();
++        }
++        MaybeNotifySysctrlPerfBurst(now);
++        if (wake_looper && !IsVsyncArmed()) {
++            WakeLooper();
++        }
++    }
++
+     void OnActivityWake(bool wake_looper) {
+         const uint64_t now = MonotonicNowNs();
+         last_activity_ns_.store(now, std::memory_order_release);
+         if (fps_vote_dropped_.load(std::memory_order_acquire)) {
+             EnsureFrameRateVote();
+         }
+-        if (adpf_power_efficient_.load(std::memory_order_acquire)) {
+-            SetAdpfIdle(false, true /* workload_reset */);
+-        }
+         // Never write synthetic VSync ticks into vsync_eventfd_ here; only wake
+         // ChoreographerLoop when VSync pacing had gone idle so real hardware VSync
+         // (or PLL external timerfd) resumes cleanly without corrupting KWin phase.
+@@ -1103,12 +1239,23 @@ public:
+ 
+     static int OnWakeSocketEvent(int fd, int events, void* data) {
+         uint8_t buf[256];
+-        while (recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
++        bool saw_input = false;
++        ssize_t n = 0;
++        while ((n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
++            for (ssize_t i = 0; i < n; ++i) {
++                if (buf[i] == 'I') {
++                    saw_input = true;
++                }
++            }
+         }
+         auto* self = static_cast<HwcClient*>(data);
+         if (self && (events & ALOOPER_EVENT_INPUT) &&
+             self->running_.load(std::memory_order_acquire)) {
+-            self->OnActivityWake(false);
++            if (saw_input) {
++                self->MarkInputActivity(false);
++            } else {
++                self->OnActivityWake(false);
++            }
+         }
+         return 1;
+     }
+@@ -1131,7 +1278,7 @@ public:
+         // Only refresh activity/wake on DOWN (0), UP (2), CANCEL (3), or FRAME (4),
+         // avoiding duplicate wakes across multi-pointer MOVE batches.
+         if (action != 1u) {
+-            WakeVsync();
++            MarkInputActivity(true);
+         }
+         ShwcTouchEvent ev{
+                 .action = action,
+@@ -1148,13 +1295,13 @@ public:
+     }
+ 
+     bool SendImeCommit(const uint8_t* data, size_t len) {
+-        WakeVsync();
++        MarkInputActivity(true);
+         return SendDisplayPacket(kTypeImeCommit, data, len, nullptr, 0);
+     }
+ 
+     bool SendUnlockedKeyMouse(uint32_t kind, int32_t code_or_btn, int32_t state,
+                               float x_norm, float y_norm, float axis_v, float axis_h) {
+-        WakeVsync();
++        MarkInputActivity(true);
+         ShwcUnlockedKeyMouse pkt{
+                 .kind = kind,
+                 .code_or_btn = code_or_btn,
+@@ -1168,7 +1315,7 @@ public:
+     }
+ 
+ private:
+-    float GetActiveVoteFps() const {
++    float GetPeakVoteFps() const {
+         if (!allow_fps_vote_.load(std::memory_order_acquire)) {
+             return 0.0f;
+         }
+@@ -1176,6 +1323,76 @@ private:
+         return mhz > 0 ? (static_cast<float>(mhz) / 1000.0f) : 144.0f;
+     }
+ 
++    float GetActiveVoteFps() const {
++        const float peak = GetPeakVoteFps();
++        if (peak <= 0.0f) {
++            return 0.0f;
++        }
++        if (peak > kAdaptiveLowFps + 5.0f &&
++            adaptive_low_fps_.load(std::memory_order_acquire)) {
++            return kAdaptiveLowFps;
++        }
++        return peak;
++    }
++
++    void UpdateAdaptiveCadenceOnPresent(uint64_t now) {
++        const float peak = GetPeakVoteFps();
++        if (peak <= kAdaptiveLowFps + 5.0f) {
++            return;
++        }
++        if (prev_present_ns_ > 0 && now > prev_present_ns_) {
++            const uint64_t dt = now - prev_present_ns_;
++            if (dt < kHighFpsDtThresholdNs) {
++                fast_frame_streak_++;
++                if (fast_frame_streak_ >= 2) {
++                    adaptive_low_fps_.store(false, std::memory_order_release);
++                    low_fps_since_ns_ = 0;
++                    MaybeNotifySysctrlPerfBurst(now);
++                }
++            } else {
++                fast_frame_streak_ = 0;
++            }
++        }
++        prev_present_ns_ = now;
++
++        if (fps_window_start_ns_ == 0 || now < fps_window_start_ns_) {
++            fps_window_start_ns_ = now;
++            fps_window_frames_ = 1;
++            return;
++        }
++        fps_window_frames_++;
++        const uint64_t win_ns = now - fps_window_start_ns_;
++        if (win_ns < 500000000ULL) {
++            return;
++        }
++        const double measured_fps =
++                (static_cast<double>(fps_window_frames_) * 1000000000.0) /
++                static_cast<double>(win_ns);
++        fps_window_start_ns_ = now;
++        fps_window_frames_ = 0;
++
++        const uint64_t last_in = last_input_ns_.load(std::memory_order_acquire);
++        const bool input_quiet = (now > last_in && (now - last_in) >= kInputHighHzHoldNs);
++        if (measured_fps > 65.0) {
++            low_fps_since_ns_ = 0;
++            if (adaptive_low_fps_.exchange(false, std::memory_order_acq_rel)) {
++                ALOGI("Adaptive refresh -> %.0fHz (cadence %.1ffps)", peak, measured_fps);
++            }
++            MaybeNotifySysctrlPerfBurst(now);
++        } else if (input_quiet && measured_fps <= 62.5) {
++            if (low_fps_since_ns_ == 0) {
++                low_fps_since_ns_ = now;
++            } else if ((now - low_fps_since_ns_) >= kLowFpsStepDownNs) {
++                if (!adaptive_low_fps_.exchange(true, std::memory_order_acq_rel)) {
++                    ALOGI("Adaptive refresh -> %.0fHz (steady %.1ffps, input quiet)",
++                          kAdaptiveLowFps, measured_fps);
++                }
++            }
++        } else {
++            low_fps_since_ns_ = 0;
++        }
++    }
++
+     std::shared_ptr<Swapchain> AllocateSwapchain(const DisplayConfig& cfg) {
+         char prop_buf[PROP_VALUE_MAX] = {};
+         int prop_len = __system_property_get("persist.sheng.hwc.linear", prop_buf);
+@@ -1345,6 +1562,15 @@ private:
+             CloseFdSafe(&release_fence_fd);
+             return;
+         }
++        // Skip kernel SCM_RIGHTS fd dup/install when SurfaceFlinger returns an already-signaled fence.
++        if (release_fence_fd >= 0) {
++            struct pollfd pfd {};
++            pfd.fd = release_fence_fd;
++            pfd.events = POLLIN;
++            if (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN)) {
++                CloseFdSafe(&release_fence_fd);
++            }
++        }
+         ShwcReleaseSlot rel{.slot_index = slot_index};
+         int fds[1] = {release_fence_fd};
+         size_t fd_cnt = (release_fence_fd >= 0) ? 1u : 0u;
+@@ -1353,13 +1579,17 @@ private:
+     }
+ 
+     static void OnBufferRelease(void* context, int release_fence_fd) {
+-        std::unique_ptr<BufferReleaseCtx> ctx(static_cast<BufferReleaseCtx*>(context));
++        auto* ctx = static_cast<BufferReleaseCtx*>(context);
+         if (!ctx) {
+             CloseFdSafe(&release_fence_fd);
+             return;
+         }
+-        if (auto client = ctx->client.lock()) {
+-            client->SendReleaseSlot(ctx->session_id, ctx->slot_index, release_fence_fd);
++        auto client = ctx->client.lock();
++        const uint64_t session_id = ctx->session_id;
++        const uint32_t slot_index = ctx->slot_index;
++        BufferReleasePool::Release(ctx);
++        if (client) {
++            client->SendReleaseSlot(session_id, slot_index, release_fence_fd);
+             release_fence_fd = -1;
+         }
+         CloseFdSafe(&release_fence_fd);
+@@ -1395,7 +1625,9 @@ private:
+             return;
+         }
+ 
++        const uint64_t now = MonotonicNowNs();
+         OnActivityWake(false);
++        UpdateAdaptiveCadenceOnPresent(now);
+ 
+         const int32_t src_w = static_cast<int32_t>(session_sc->width);
+         const int32_t src_h = static_cast<int32_t>(session_sc->height);
+@@ -1455,8 +1687,8 @@ private:
+                                             ANATIVEWINDOW_TRANSFORM_IDENTITY);
+         }
+ 
+-        auto* rel_ctx =
+-                new BufferReleaseCtx{weak_from_this(), session_sc, session_id, pkt.slot_index};
++        auto* rel_ctx = BufferReleasePool::Acquire(
++                release_pool_, weak_from_this(), session_sc, session_id, pkt.slot_index);
+         ASurfaceTransaction_setBufferWithRelease(tx, holder->sc,
+                                                  session_sc->slots[pkt.slot_index].ahb,
+                                                  render_fence_fd, rel_ctx,
+@@ -1479,8 +1711,11 @@ private:
+         }
+ 
+         if (need_vote) {
+-            ASurfaceTransaction_setFrameRate(tx, holder->sc, desired_vote_fps,
+-                                             ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
++            const int8_t compat =
++                    (desired_vote_fps > 0.0f && desired_vote_fps <= kAdaptiveLowFps + 1.0f)
++                            ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
++                            : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
++            ASurfaceTransaction_setFrameRate(tx, holder->sc, desired_vote_fps, compat);
+         }
+ 
+         // On external follower displays, sparsely sample SurfaceFlinger's latch timestamp via
+@@ -1496,8 +1731,6 @@ private:
+         ASurfaceTransaction_apply(tx);
+         ASurfaceTransaction_delete(tx);
+ 
+-        ReportAdpfFrame(MonotonicNowNs());
+-
+         // Re-arm VSync pacing / wake looper only if it had gone idle.
+         if (!IsVsyncArmed()) {
+             WakeLooper();
+@@ -1538,172 +1771,19 @@ private:
+         EnsureAdpfSession();
+     }
+ 
+-    void EnsureAdpfSession() {
+-        if (!running_.load(std::memory_order_acquire)) {
+-            return;
+-        }
+-        std::vector<pid_t> tids;
+-        tids.reserve(3);
+-        const pid_t d_tid = display_tid_.load(std::memory_order_acquire);
+-        const pid_t c_tid = choreo_tid_.load(std::memory_order_acquire);
+-        const pid_t i_tid = input_tid_.load(std::memory_order_acquire);
+-        if (d_tid > 0) tids.push_back(d_tid);
+-        if (c_tid > 0) tids.push_back(c_tid);
+-        if (i_tid > 0) tids.push_back(i_tid);
+-        if (tids.empty()) {
+-            return;
+-        }
+-
+-        std::shared_ptr<SurfaceControlHolder> holder;
+-        {
+-            std::lock_guard<std::mutex> lk(surface_mutex_);
+-            holder = sc_holder_;
+-        }
+-
+-        std::lock_guard<std::mutex> lk(adpf_mutex_);
+-        if (!running_.load(std::memory_order_acquire)) {
+-            return;
+-        }
+-        if (adpf_session_) {
+-            if (tids != adpf_tids_) {
+-                if (APerformanceHint_setThreads(adpf_session_, tids.data(), tids.size()) == 0) {
+-                    adpf_tids_ = std::move(tids);
+-                }
+-            }
+-            return;
+-        }
+-
+-        if (!adpf_mgr_) {
+-            if (!APerformanceHint_isFeatureSupported(APERF_HINT_SESSIONS)) {
+-                return;
+-            }
+-            adpf_mgr_ = APerformanceHint_getManager();
+-            if (!adpf_mgr_) {
+-                return;
+-            }
+-        }
+-
+-        const uint32_t mhz = target_refresh_mhz_.load(std::memory_order_acquire);
+-        const int64_t target_ns = std::clamp<int64_t>(
+-                mhz > 0 ? static_cast<int64_t>(1000000000000ULL / mhz)
+-                        : static_cast<int64_t>(kDefaultPeriodNs),
+-                4000000LL, 33333333LL);
+-
+-        APerformanceHintSession* session = nullptr;
+-        bool used_graphics_pipeline = false;
+-        ASessionCreationConfig* cfg = ASessionCreationConfig_create();
+-        if (cfg) {
+-            ASessionCreationConfig_setTids(cfg, tids.data(), tids.size());
+-            ASessionCreationConfig_setTargetWorkDurationNanos(cfg, target_ns);
+-            if (APerformanceHint_isFeatureSupported(APERF_HINT_GRAPHICS_PIPELINE)) {
+-                ASessionCreationConfig_setGraphicsPipeline(cfg, true);
+-                used_graphics_pipeline = true;
+-            }
+-            if (holder && holder->sc &&
+-                APerformanceHint_isFeatureSupported(APERF_HINT_SURFACE_BINDING)) {
+-                ASurfaceControl* sc_arr[1] = {holder->sc};
+-                ASessionCreationConfig_setNativeSurfaces(cfg, nullptr, 0, sc_arr, 1);
+-            }
+-            int rc = APerformanceHint_createSessionUsingConfig(adpf_mgr_, cfg, &session);
+-            ASessionCreationConfig_release(cfg);
+-            if (rc != 0 && rc != EBUSY) {
+-                session = nullptr;
+-            }
+-        }
+-        if (!session) {
+-            used_graphics_pipeline = false;
+-            std::vector<int32_t> tids32(tids.begin(), tids.end());
+-            session = APerformanceHint_createSession(adpf_mgr_, tids32.data(), tids32.size(),
+-                                                     target_ns);
+-        }
+-        if (!session) {
+-            ALOGW("ADPF session creation unavailable");
+-            return;
+-        }
+-
+-        adpf_session_ = session;
+-        adpf_tids_ = std::move(tids);
+-        adpf_target_ns_ = target_ns;
+-        if (!adpf_work_dur_) {
+-            adpf_work_dur_ = AWorkDuration_create();
+-        }
+-        adpf_power_efficient_.store(false, std::memory_order_release);
+-        ALOGI("ADPF session active (tids=%zu target=%lldns graphics_pipeline=%d)",
+-              adpf_tids_.size(), static_cast<long long>(target_ns),
+-              used_graphics_pipeline ? 1 : 0);
+-    }
+-
+-    void UpdateAdpfTarget(int64_t period_ns) {
+-        const int64_t target_ns = std::clamp<int64_t>(period_ns, 4000000LL, 33333333LL);
+-        std::lock_guard<std::mutex> lk(adpf_mutex_);
+-        if (adpf_session_ && adpf_target_ns_ != target_ns) {
+-            if (APerformanceHint_updateTargetWorkDuration(adpf_session_, target_ns) == 0) {
+-                adpf_target_ns_ = target_ns;
+-            }
+-        }
++    // ADPF disabled: SM8550 lacks APERF_HINT_GRAPHICS_PIPELINE (graphics_pipeline=0) and
++    // VmTerminalApp cannot attach Linux chroot KWin/Chrome TIDs, so per-frame PowerHAL Binder
++    // IPCs only burned CPU/Binder traffic without boosting the actual compositor threads.
++    // Linux scheduling boost is instead handled dynamically via sysctrl_helper perf_burst.
++    void EnsureAdpfSession() {}
++    void UpdateAdpfTarget(int64_t /*period_ns*/) {}
++    void UpdateAdpfSurface(const std::shared_ptr<SurfaceControlHolder>& /*holder*/) {}
++    void SetAdpfIdle(bool idle, bool /*workload_reset*/) {
++        adpf_power_efficient_.store(idle, std::memory_order_release);
+     }
+-
+-    void UpdateAdpfSurface(const std::shared_ptr<SurfaceControlHolder>& holder) {
+-        std::lock_guard<std::mutex> lk(adpf_mutex_);
+-        if (!adpf_session_ || !APerformanceHint_isFeatureSupported(APERF_HINT_SURFACE_BINDING)) {
+-            return;
+-        }
+-        if (holder && holder->sc) {
+-            ASurfaceControl* sc_arr[1] = {holder->sc};
+-            APerformanceHint_setNativeSurfaces(adpf_session_, nullptr, 0, sc_arr, 1);
+-        } else {
+-            APerformanceHint_setNativeSurfaces(adpf_session_, nullptr, 0, nullptr, 0);
+-        }
+-    }
+-
+-    void SetAdpfIdle(bool idle, bool workload_reset) {
+-        std::lock_guard<std::mutex> lk(adpf_mutex_);
+-        if (!adpf_session_) {
+-            adpf_power_efficient_.store(idle, std::memory_order_release);
+-            return;
+-        }
+-        const bool prev = adpf_power_efficient_.exchange(idle, std::memory_order_acq_rel);
+-        if (prev != idle && APerformanceHint_isFeatureSupported(APERF_HINT_POWER_EFFICIENCY)) {
+-            APerformanceHint_setPreferPowerEfficiency(adpf_session_, idle);
+-        }
+-        if (!idle && workload_reset && prev) {
+-            APerformanceHint_notifyWorkloadReset(adpf_session_, true, true, "sheng_hwc_wake");
+-        }
+-    }
+-
+-    void ReportAdpfFrame(uint64_t frame_done_ns) {
+-        std::unique_lock<std::mutex> lk(adpf_mutex_, std::try_to_lock);
+-        if (!lk.owns_lock() || !adpf_session_ || !adpf_work_dur_) {
+-            return;
+-        }
+-        const uint64_t vsync_ns = last_vsync_ns_.load(std::memory_order_acquire);
+-        uint64_t start_ns = (vsync_ns > 0 && frame_done_ns > vsync_ns &&
+-                             (frame_done_ns - vsync_ns) < 50000000ULL)
+-                                    ? vsync_ns
+-                                    : (frame_done_ns > 2000000ULL ? frame_done_ns - 2000000ULL : 1ULL);
+-        const int64_t dur_ns = std::clamp<int64_t>(
+-                static_cast<int64_t>(frame_done_ns - start_ns), 500000LL, 50000000LL);
+-        AWorkDuration_setWorkPeriodStartTimestampNanos(adpf_work_dur_,
+-                                                       static_cast<int64_t>(start_ns));
+-        AWorkDuration_setActualTotalDurationNanos(adpf_work_dur_, dur_ns);
+-        AWorkDuration_setActualCpuDurationNanos(adpf_work_dur_, dur_ns);
+-        AWorkDuration_setActualGpuDurationNanos(adpf_work_dur_, 0);
+-        APerformanceHint_reportActualWorkDuration2(adpf_session_, adpf_work_dur_);
+-    }
+-
++    void ReportAdpfFrame(uint64_t /*frame_done_ns*/) {}
+     void CloseAdpfSession() {
+-        std::lock_guard<std::mutex> lk(adpf_mutex_);
+-        if (adpf_session_) {
+-            APerformanceHint_closeSession(adpf_session_);
+-            adpf_session_ = nullptr;
+-        }
+-        if (adpf_work_dur_) {
+-            AWorkDuration_release(adpf_work_dur_);
+-            adpf_work_dur_ = nullptr;
+-        }
+-        adpf_tids_.clear();
+-        adpf_target_ns_ = 0;
+-        adpf_power_efficient_.store(false, std::memory_order_release);
++        adpf_power_efficient_.store(true, std::memory_order_release);
+     }
+ 
+     void NotifyClipboardJava(const uint8_t* data, size_t len) {
+@@ -2307,12 +2387,16 @@ private:
+     std::string display_sock_path_;
+     std::string input_sock_path_;
+     std::string wake_sock_path_;
++    std::string sysctrl_app_sock_path_;
+ 
+     int quit_eventfd_ = -1;
+     int vsync_shm_fd_ = -1;
+     int vsync_eventfd_ = -1;
+     int ext_vsync_timerfd_ = -1;
+     int wake_sock_fd_ = -1;
++    std::mutex perf_sock_mutex_;
++    int perf_sock_fd_ = -1;
++    std::atomic<uint64_t> last_perf_burst_ping_ns_{0};
+     ShwcVsyncShm* vsync_shm_ = nullptr;
+     uint64_t next_ext_vsync_ns_ = 0;
+ 
+@@ -2322,6 +2406,14 @@ private:
+     std::atomic<bool> immediate_reconnect_{false};
+     std::atomic<bool> allow_fps_vote_{true};
+     std::atomic<uint32_t> target_refresh_mhz_{kDefaultRefreshMhz};
++    std::atomic<bool> adaptive_low_fps_{false};
++    std::atomic<uint64_t> last_input_ns_{0};
++    uint64_t prev_present_ns_ = 0;
++    uint32_t fast_frame_streak_ = 0;
++    uint64_t fps_window_start_ns_ = 0;
++    uint32_t fps_window_frames_ = 0;
++    uint64_t low_fps_since_ns_ = 0;
++    std::shared_ptr<BufferReleasePool> release_pool_;
+     std::shared_ptr<Swapchain> active_swapchain_;
+ 
+     std::atomic<bool> running_{false};
+@@ -2343,13 +2435,7 @@ private:
+     std::atomic<pid_t> display_tid_{0};
+     std::atomic<pid_t> input_tid_{0};
+ 
+-    std::mutex adpf_mutex_;
+-    APerformanceHintManager* adpf_mgr_ = nullptr;
+-    APerformanceHintSession* adpf_session_ = nullptr;
+-    AWorkDuration* adpf_work_dur_ = nullptr;
+-    std::vector<pid_t> adpf_tids_;
+-    int64_t adpf_target_ns_ = 0;
+-    std::atomic<bool> adpf_power_efficient_{false};
++    std::atomic<bool> adpf_power_efficient_{true};
+ 
+     std::mutex input_grab_notify_mutex_;
+ 
+diff --git a/android/TerminalApp/res/layout/activity_headless.xml b/android/TerminalApp/res/layout/activity_headless.xml
+index d845a24..6f93629 100644
+--- a/android/TerminalApp/res/layout/activity_headless.xml
++++ b/android/TerminalApp/res/layout/activity_headless.xml
+@@ -116,6 +116,51 @@
+     </LinearLayout>
+ 
+ 
++    <LinearLayout
++        android:id="@+id/terminal_lazy_placeholder"
++        android:layout_width="match_parent"
++        android:layout_height="match_parent"
++        android:layout_alignParentStart="true"
++        android:layout_above="@+id/modifier_keys_container"
++        android:layout_below="@id/menu_container"
++        android:gravity="center"
++        android:orientation="vertical"
++        android:padding="24dp"
++        android:visibility="gone">
++        <TextView
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:text="@string/terminal_lazy_title"
++            android:textAppearance="?attr/textAppearanceHeadlineSmall" />
++        <TextView
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
++            android:gravity="center"
++            android:maxWidth="420dp"
++            android:text="@string/terminal_lazy_subtitle"
++            android:textAppearance="?attr/textAppearanceBodyMedium"
++            android:alpha="0.75" />
++        <LinearLayout
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:layout_marginTop="20dp"
++            android:orientation="horizontal">
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/placeholder_open_desktop_button"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:text="@string/open_linux_desktop" />
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/placeholder_open_terminal_button"
++                style="@style/Widget.Material3.Button.OutlinedButton"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:layout_marginStart="12dp"
++                android:text="@string/open_web_terminal" />
++        </LinearLayout>
++    </LinearLayout>
++
+     <androidx.viewpager2.widget.ViewPager2
+         android:id="@+id/pager"
+         android:layout_width="match_parent"
+diff --git a/android/TerminalApp/res/values/strings.xml b/android/TerminalApp/res/values/strings.xml
+index 22d1fca..770438f 100644
+--- a/android/TerminalApp/res/values/strings.xml
++++ b/android/TerminalApp/res/values/strings.xml
+@@ -247,4 +247,12 @@
+     <string name="start_linux_in_progress">Starting Linux desktop…</string>
+     <!-- Error message if starting Linux desktop failed [CHAR LIMIT=none] -->
+     <string name="start_linux_failed">Failed to start Linux desktop: <xliff:g id="error" example="timeout">%1$s</xliff:g></string>
++    <!-- Lazy-loaded terminal placeholder title [CHAR LIMIT=40] -->
++    <string name="terminal_lazy_title">Linux Workspace Ready</string>
++    <!-- Lazy-loaded terminal placeholder description [CHAR LIMIT=none] -->
++    <string name="terminal_lazy_subtitle">Web terminal is loaded on demand to save ~120 MB RAM when using Linux Desktop.</string>
++    <!-- Primary button to open Linux Desktop [CHAR LIMIT=24] -->
++    <string name="open_linux_desktop">Open Linux Desktop</string>
++    <!-- Secondary button to open a web terminal tab [CHAR LIMIT=24] -->
++    <string name="open_web_terminal">Open Web Terminal</string>
+ </resources>
