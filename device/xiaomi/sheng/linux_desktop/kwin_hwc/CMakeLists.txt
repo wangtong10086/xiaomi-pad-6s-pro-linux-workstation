@@ -28,6 +28,10 @@ find_package(Freetype REQUIRED)
 find_package(Fontconfig REQUIRED)
 find_package(Libdrm REQUIRED)
 find_package(gbm REQUIRED)
+find_package(PkgConfig QUIET)
+if (PkgConfig_FOUND)
+    pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+endif()
 
 # Include installed KWin public/export headers first, then full Debian KWin source tree for internal headers.
 include_directories(BEFORE SYSTEM /usr/include/kwin "${KWIN_SRC}/src" "${CMAKE_CURRENT_BINARY_DIR}")
@@ -259,6 +263,11 @@ target_link_libraries(kwin_wayland_sheng
     Wayland::Client
     ${CMAKE_DL_LIBS}
 )
+
+if (TARGET PkgConfig::PIPEWIRE)
+    target_compile_definitions(kwin_wayland_sheng PRIVATE SHENG_HAVE_PIPEWIRE=1)
+    target_link_libraries(kwin_wayland_sheng PkgConfig::PIPEWIRE)
+endif()
 
 kcoreaddons_target_static_plugins(kwin_wayland_sheng NAMESPACE "kwin/effects/plugins")
 

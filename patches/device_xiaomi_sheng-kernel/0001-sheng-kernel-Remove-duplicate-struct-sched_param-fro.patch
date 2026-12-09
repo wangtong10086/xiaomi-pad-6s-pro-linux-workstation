@@ -1,0 +1,45 @@
+From beb8402049e2d84e946c27175cc8e689663fe2b1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 09:01:24 +0800
+Subject: [PATCH 1/2] sheng-kernel: Remove duplicate struct sched_param from
+ types.h
+
+---
+ Android.bp                         | 6 +-----
+ kernel-headers/linux/sched/types.h | 8 +++++---
+ 2 files changed, 6 insertions(+), 8 deletions(-)
+
+diff --git a/Android.bp b/Android.bp
+index 16c971e..a39baa7 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -1,5 +1 @@
+-kernel_headers {
+-    name: "qti_display_kernel_headers",
+-    vendor_available: true,
+-    recovery_available: true,
+-}
++// Empty - qti_display_kernel_headers is provided by hardware/qcom-caf/common/Android.bp
+diff --git a/kernel-headers/linux/sched/types.h b/kernel-headers/linux/sched/types.h
+index 8186aa1..683f49f 100644
+--- a/kernel-headers/linux/sched/types.h
++++ b/kernel-headers/linux/sched/types.h
+@@ -4,9 +4,11 @@
+ 
+ #include <linux/types.h>
+ 
+-struct sched_param {
+-	int sched_priority;
+-};
++/*
++ * In Bionic / Android userspace, struct sched_param is defined in <sched.h>.
++ * To prevent redefinition conflicts with Bionic libc headers, struct sched_param
++ * is omitted here (matching bionic/libc/kernel/uapi/linux/sched/types.h).
++ */
+ 
+ #define SCHED_ATTR_SIZE_VER0	48	/* sizeof first published struct */
+ #define SCHED_ATTR_SIZE_VER1	56	/* add: util_{min,max} */
+-- 
+2.43.0
+

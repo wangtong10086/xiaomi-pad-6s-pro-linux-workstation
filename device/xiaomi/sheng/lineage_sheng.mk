@@ -22,9 +22,11 @@ PRODUCT_MANUFACTURER := Xiaomi
 
 PRODUCT_GMS_CLIENTID_BASE := android-xiaomi
 
-# Built-in MindTheGapps-16.0 Integration (FEAT-06)
+# Optional MindTheGapps-16.0 Integration (auto-detected when vendor/gapps is present)
+ifneq ($(wildcard vendor/gapps/arm64/arm64-vendor.mk),)
 PRODUCT_SOONG_NAMESPACES += vendor/gapps/arm64 vendor/gapps/common
-$(call inherit-product, vendor/gapps/arm64/arm64-vendor.mk)
+$(call inherit-product-if-exists, vendor/gapps/arm64/arm64-vendor.mk)
+endif
 
 # Magisk Manager APK is installed as a user app via /system/etc/magisk_preseed/Magisk.apk.preseed
 # (00-install-magisk-apk.sh); never ship in /product/app as a system app (Magisk refuses FLAG_SYSTEM).

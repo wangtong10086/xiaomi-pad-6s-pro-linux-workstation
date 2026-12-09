@@ -1,0 +1,37 @@
+From 1bfaf7719b4c7d26c2bb25b13a88dcb52c0405b3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 08:35:04 +0800
+Subject: [PATCH] half: replace f32::from with cast to avoid rustc 1.88-dev
+ MentionedItems ICE
+
+Change-Id: I8b35ae02ff3771739941f7a0b18aeb48d5bda8ef
+---
+ crates/half/src/binary16.rs | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/crates/half/src/binary16.rs b/crates/half/src/binary16.rs
+index b622f01f..9fb7c545 100644
+--- a/crates/half/src/binary16.rs
++++ b/crates/half/src/binary16.rs
+@@ -808,7 +808,7 @@ impl From<i8> for f16 {
+     #[inline]
+     fn from(x: i8) -> f16 {
+         // Convert to f32, then to f16
+-        f16::from_f32(f32::from(x))
++        f16::from_f32(x as f32)
+     }
+ }
+ 
+@@ -816,7 +816,7 @@ impl From<u8> for f16 {
+     #[inline]
+     fn from(x: u8) -> f16 {
+         // Convert to f32, then to f16
+-        f16::from_f32(f32::from(x))
++        f16::from_f32(x as f32)
+     }
+ }
+ 
+-- 
+2.43.0
+

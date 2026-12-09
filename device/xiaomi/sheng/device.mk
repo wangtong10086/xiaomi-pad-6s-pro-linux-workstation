@@ -78,17 +78,28 @@ PRODUCT_PACKAGES += \
     apply_privacy_policy.sh
 
 
-# Xiaomi Proprietary Apps (FEAT-08)
+# Sheng External Display, Linux Workstation Helpers & Overlays
+PRODUCT_PACKAGES += \
+    ShengExtDisplay \
+    ShengBookmarksOverlay \
+    sheng-winp-hotkey \
+    sheng_extdisplay_helper \
+    sheng_sysctrl_helper
+
+# Optional Xiaomi Proprietary Apps (auto-detected when staged locally)
+ifneq ($(wildcard packages/apps/MIUISuperMarket/Android.bp),)
 PRODUCT_PACKAGES += \
     MIUISuperMarket \
-    privapp-permissions-xiaomi-market.xml \
+    privapp-permissions-xiaomi-market.xml
+endif
+
+ifneq ($(wildcard packages/apps/TouchService/Android.bp),)
+PRODUCT_PACKAGES += \
     TouchService \
     privapp-permissions-touchservice.xml \
     stylus_page_key_bw_config.json \
-    stylus_palm_reject_config.json \
-    ShengExtDisplay \
-    ShengBookmarksOverlay \
-    sheng-winp-hotkey
+    stylus_palm_reject_config.json
+endif
 
 # External Display 4-Mode Controller Daemon, Universal Dock Quirk DB & DP Link Stability Guard
 PRODUCT_COPY_FILES += \
@@ -100,7 +111,7 @@ PRODUCT_COPY_FILES += \
 
 # Magisk & Vector Preseed Staging (FEAT-07)
 PRESEED_SRC_DIR := $(LOCAL_PATH)/preseed/staged
-PRESEED_FILES := $(shell find $(PRESEED_SRC_DIR) -type f)
+PRESEED_FILES := $(shell find $(PRESEED_SRC_DIR) -type f 2>/dev/null)
 PRODUCT_COPY_FILES += \
     $(foreach f,$(PRESEED_FILES),$(f):$(subst $(PRESEED_SRC_DIR),$(TARGET_COPY_OUT_SYSTEM)/etc/magisk_preseed,$(if $(filter %.apk,$(f)),$(f).preseed,$(f))))
 

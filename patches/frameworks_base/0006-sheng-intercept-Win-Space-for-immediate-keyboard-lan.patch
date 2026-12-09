@@ -1,0 +1,39 @@
+From 2e5f627e1b439f9f7e83dbcd6a77f5c8e40e1eaa Mon Sep 17 00:00:00 2001
+From: Xiaomi Pad 6S Pro Linux Workstation
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 06:35:25 +0800
+Subject: [PATCH 6/6] sheng: intercept Win+Space for immediate keyboard
+ language switch
+
+---
+ .../android/server/input/KeyGestureController.java | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/services/core/java/com/android/server/input/KeyGestureController.java b/services/core/java/com/android/server/input/KeyGestureController.java
+index b24fdb5..041e3f8 100644
+--- a/services/core/java/com/android/server/input/KeyGestureController.java
++++ b/services/core/java/com/android/server/input/KeyGestureController.java
+@@ -1100,6 +1100,20 @@ final class KeyGestureController {
+         final int deviceId = event.getDeviceId();
+         final boolean firstDown = down && repeatCount == 0;
+ 
++        if (keyCode == KeyEvent.KEYCODE_SPACE && KeyEvent.metaStateHasModifiers(
++                metaState & ~KeyEvent.META_SHIFT_MASK, KeyEvent.META_META_ON)) {
++            mPendingMetaAction = false;
++            if (firstDown) {
++                handleKeyGesture(deviceId, new int[]{keyCode},
++                        KeyEvent.META_META_ON | (event.isShiftPressed()
++                                ? KeyEvent.META_SHIFT_ON : 0),
++                        KeyGestureEvent.KEY_GESTURE_TYPE_LANGUAGE_SWITCH,
++                        KeyGestureEvent.ACTION_GESTURE_COMPLETE, displayId,
++                        focusedToken, /* flags = */0, /* appLaunchData = */null);
++            }
++            return true;
++        }
++
+         // Handle App launch shortcuts
+         AppLaunchShortcutManager.InterceptKeyResult result = mAppLaunchShortcutManager.interceptKey(
+                 event);
+-- 
+2.43.0
+

@@ -1,6 +1,6 @@
 # Magisk 31.1, Integrity Stack & Attestation Guide (`sheng`)
 
-This document describes the verified root, Magisk, and Play Integrity architecture deployed on `<DEVICE_SERIAL>` (persisted in `source/device/xiaomi/sheng`, branch `sheng`).
+This document describes the verified root, Magisk, and Play Integrity template architecture for Xiaomi Pad 6S Pro 12.4 (`sheng`, implemented under `device/xiaomi/sheng/`).
 
 ## 1. Magisk 31.1 (`31100`) User-App & Daemon Architecture
 
@@ -25,7 +25,7 @@ To satisfy Magisk Manager `env_check 31.1 31100 == 0` and native `magisk --insta
 
 ## 2. Verified 3/3 GREEN Integrity Module Stack
 
-Live Play Store Check Integrity verdict on `<DEVICE_SERIAL>` (persists across cold reboot):
+Live Play Store Check Integrity verdict on Xiaomi Pad 6S Pro (`sheng`, persists across cold reboot):
 **`[MEETS_BASIC_INTEGRITY, MEETS_DEVICE_INTEGRITY, MEETS_STRONG_INTEGRITY]`** (pre-reboot `TestId: dGVzdGluZy02d2thbjN3azE3YWtxZzBxeHN3YWc3`, post-cold-reboot `TestId: dGVzdGluZy03dzZrZHpxbGpzcGEwaHprem42Y2xq`); X (`com.twitter.android`) Google Sign-In account picker (`GoogleSignInActivity`) unblocked cleanly.
 
 | Module | Version | Key Configuration |
@@ -59,14 +59,14 @@ Live Play Store Check Integrity verdict on `<DEVICE_SERIAL>` (persists across co
 ### Gate 1: Local / Offline Checks (Zero Network Calls — Must Be 100% Green First)
 
 ```sh
-ADB=${WORKSPACE_ROOT}/bin/adb-pad
+ADB=./tools/adb-pad
 $ADB shell "getenforce; id; getprop ro.debuggable; getprop ro.product.model; getprop ro.product.model_for_attestation; getprop ro.build.display.id; getprop ro.build.version.security_patch; getprop ro.vendor.build.security_patch; getprop ro.boot.vbmeta.device_state; getprop ro.boot.veritymode"
 $ADB shell "/debug_ramdisk/magisk --path; /data/adb/magisk/magisk -v; /data/adb/magisk/magisk -V"
 ```
 
 - Confirm `getenforce=Enforcing`, `id=uid=0(root)`, `ro.debuggable=0`, `model=24018RPACG`, patches `2026-11-05`, zero Magisk/Specter/TrickyStore/PIF/Zygisk SELinux AVC denials.
 - If inspecting `/data/misc/keystore/persistent.sqlite` offline (to verify cert issuer, `deviceLocked=TRUE`, `verifiedBootState=0`, `verifiedBootHash == ro.boot.vbmeta.digest`, `osPatchLevel=202611`, `[717]=24018RPACG`), delete any temporary scratch copy immediately after inspection.
-- Verify zero `keybox.xml` or private key material exists in `${WORKSPACE_ROOT}/source` or `${WORKSPACE_ROOT}/`.
+- Verify zero `keybox.xml` or private key material exists in your AOSP source tree or git workspace.
 
 ### Gate 2: Single Live Check (Only After Gate 1 Passes)
 
@@ -79,11 +79,11 @@ $ADB shell "/debug_ramdisk/magisk --path; /data/adb/magisk/magisk -v; /data/adb/
 
 `qixu_integrity_repair` (`1.1.0-sheng`) manages automated PIF Canary + unrevoked TAKR keybox refresh (`sh /data/adb/modules/qixu_integrity_repair/bin/qixu-integrity doctor` or `repair`).
 
-1. Keep any private `keybox.xml` **outside** `source/`, `${WORKSPACE_ROOT}/`, and git (never commit or copy into any repo).
+1. Keep any private `keybox.xml` **outside** your AOSP source tree and git repositories (never commit or copy into any repo).
 2. If `qixu-integrity repair` refreshes `custom.pif.prop`, ensure **`spoofVendingFinger=1`** and **`spoofSignature=1`** remain enabled in `/data/adb/modules/playintegrityfix/custom.pif.prop` (required on `sheng` until a private-release-key-signed Android 16 ROM build replaces the `:15/...VNXCNXM` fingerprint & AOSP `platform` testkey).
 3. If replacing `keybox.xml` manually:
    ```sh
-   ADB=${WORKSPACE_ROOT}/bin/adb-pad
+   ADB=./tools/adb-pad
    $ADB push /path/to/private/keybox.xml /data/adb/tricky_store/keybox.xml
    $ADB shell "chown 0:0 /data/adb/tricky_store/keybox.xml && chmod 0600 /data/adb/tricky_store/keybox.xml && rm -f /data/adb/tricky_store/key_db/keystore.db* && sync"
    $ADB reboot

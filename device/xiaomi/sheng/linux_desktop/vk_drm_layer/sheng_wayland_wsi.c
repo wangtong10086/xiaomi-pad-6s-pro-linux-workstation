@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include "sheng_wayland_wsi.h"
 
+#include <dlfcn.h>
 #include <drm/drm_fourcc.h>
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,7 @@
 
 #define MAX_SWAPCHAIN_IMAGES 6
 #define MAX_KWIN_MODS 16
+#define MAX_CACHED_MOD_PAIRS 128
 
 static int wsi_debug_enabled(void) {
     static int cached = -1;
@@ -50,11 +53,44 @@ static int wsi_force_linear(void) {
 
 #define WDBG(fmt, ...) do { if (wsi_debug_enabled()) fprintf(stderr, "[sheng_wsi] " fmt "\n", ##__VA_ARGS__); } while (0)
 
+typedef struct DmabufFmtMod {
+    uint32_t fourcc;
+    uint64_t mod;
+} DmabufFmtMod;
+
+/*
+ * Per-wl_display cached zwp_linux_dmabuf_v1 global and supported modifier table.
+ * Binding wl_registry once per wl_display avoids leaking server-side wl_registry
+ * objects (wl_registry has no Wayland destructor request) and eliminates rapid
+ * client object-ID recycling across popup/menu/resize swapchain churn.
+ */
+typedef struct ShengWlDisplayCache {
+    struct wl_display *wl_dpy;
+    int wl_fd;
+    int refcount;
+    bool in_list;
+    bool invalid;
+    bool probed;
+    pthread_mutex_t probe_lock;
+
+    struct wl_event_queue *wl_queue;
+    struct wl_display *dpy_wrap;
+    struct wl_registry *registry;
+    struct zwp_linux_dmabuf_v1 *dmabuf;
+
+    uint32_t fmt_mod_count;
+    DmabufFmtMod fmt_mods[MAX_CACHED_MOD_PAIRS];
+
+    struct ShengWlDisplayCache *next;
+} ShengWlDisplayCache;
+
 typedef struct WlSurfaceEntry {
     VkInstance instance;
     VkSurfaceKHR surface;
     struct wl_display *wl_dpy;
     struct wl_surface *wl_surf;
+    ShengWlDisplayCache *dpy_cache;
+    bool wl_surf_dead;
     struct WlSurfaceEntry *next;
 } WlSurfaceEntry;
 
@@ -71,15 +107,15 @@ typedef struct SwapSlot {
 
 typedef struct ShengWlSwapchain {
     VkDevice device;
+    VkSurfaceKHR vk_surface;
     ShengWsiDevFuncs dev_fn;
     VkQueue gfx_queue;
 
     struct wl_display *wl_dpy;
+    struct wl_surface *wl_surf;
+    ShengWlDisplayCache *dpy_cache;
     struct wl_event_queue *wl_queue;
-    struct wl_display *dpy_wrap;
     struct wl_surface *surf_wrap;
-    struct wl_registry *registry;
-    struct zwp_linux_dmabuf_v1 *dmabuf;
 
     uint32_t width;
     uint32_t height;
@@ -98,69 +134,304 @@ typedef struct ShengWlSwapchain {
     bool frame_pending;
     bool retired;
 
+    _Atomic int refcount;
+    _Atomic bool retiring;
+    _Atomic bool surface_dead;
+
     pthread_mutex_t lock;
     struct ShengWlSwapchain *next;
 } ShengWlSwapchain;
 
+/*
+ * Lock discipline (never nested, deadlock-free by construction):
+ *   - g_wsi_lock: short critical sections protecting g_surfaces & g_swapchains
+ *   - g_dpy_cache_lock: short critical sections protecting g_display_caches & refcount
+ *   - cache->probe_lock: one-time wl_display_roundtrip_queue per wl_display
+ *   - sc->lock: per-swapchain Wayland queue/surface operations and teardown barrier
+ */
 static pthread_mutex_t g_wsi_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_dpy_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static ShengWlDisplayCache *g_display_caches = NULL;
 static WlSurfaceEntry *g_surfaces = NULL;
 static ShengWlSwapchain *g_swapchains = NULL;
 
-void sheng_wsi_register_surface(VkInstance instance, VkSurfaceKHR surface,
-                                struct wl_display *display, struct wl_surface *wl_surf) {
-    if (!surface || !display || !wl_surf) return;
-    WlSurfaceEntry *e = (WlSurfaceEntry *)calloc(1, sizeof(*e));
-    if (!e) return;
-    e->instance = instance;
-    e->surface = surface;
-    e->wl_dpy = display;
-    e->wl_surf = wl_surf;
-    pthread_mutex_lock(&g_wsi_lock);
-    e->next = g_surfaces;
-    g_surfaces = e;
-    pthread_mutex_unlock(&g_wsi_lock);
-    WDBG("register wl_surface=%p wl_dpy=%p -> VkSurface=%p", (void *)wl_surf, (void *)display, (void *)surface);
-}
+typedef void (*sheng_wl_surface_destroy_cb_t)(void *wl_surf);
+typedef void (*sheng_register_cb_fn_t)(sheng_wl_surface_destroy_cb_t cb);
+static _Atomic bool g_wl_destroy_hook_registered = false;
 
-void sheng_wsi_unregister_surface(VkSurfaceKHR surface) {
-    if (!surface) return;
-    pthread_mutex_lock(&g_wsi_lock);
-    WlSurfaceEntry **pp = &g_surfaces;
-    while (*pp) {
-        if ((*pp)->surface == surface) {
-            WlSurfaceEntry *v = *pp;
-            *pp = v->next;
-            free(v);
-            break;
-        }
-        pp = &(*pp)->next;
+static void sheng_wsi_notify_wl_surface_destroyed(void *wl_surf_ptr);
+
+static void ensure_wl_destroy_hook_registered(void) {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong_explicit(&g_wl_destroy_hook_registered, &expected, true,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        return;
     }
-    pthread_mutex_unlock(&g_wsi_lock);
+    sheng_register_cb_fn_t reg =
+        (sheng_register_cb_fn_t)dlsym(RTLD_DEFAULT, "sheng_register_wl_surface_destroy_cb");
+    if (reg) {
+        reg(sheng_wsi_notify_wl_surface_destroyed);
+        WDBG("registered pre-destroy wl_surface hook with libShengDrmSyncFix");
+    }
 }
 
-void sheng_wsi_cleanup_instance(VkInstance instance) {
-    pthread_mutex_lock(&g_wsi_lock);
-    WlSurfaceEntry **pp = &g_surfaces;
+__attribute__((destructor))
+static void sheng_wsi_module_fini(void) {
+    if (atomic_exchange_explicit(&g_wl_destroy_hook_registered, false, memory_order_acq_rel)) {
+        sheng_register_cb_fn_t reg =
+            (sheng_register_cb_fn_t)dlsym(RTLD_DEFAULT, "sheng_register_wl_surface_destroy_cb");
+        if (reg) {
+            reg(NULL);
+        }
+    }
+}
+
+static bool is_tracked_fourcc(uint32_t fmt) {
+    switch (fmt) {
+        case DRM_FORMAT_ARGB8888:
+        case DRM_FORMAT_XRGB8888:
+        case DRM_FORMAT_ABGR8888:
+        case DRM_FORMAT_XBGR8888:
+        case DRM_FORMAT_ABGR2101010:
+        case DRM_FORMAT_XBGR2101010:
+        case DRM_FORMAT_ARGB2101010:
+        case DRM_FORMAT_XRGB2101010:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void on_dmabuf_format(void *data, struct zwp_linux_dmabuf_v1 *dmabuf, uint32_t format) {
+    (void)data; (void)dmabuf; (void)format;
+}
+
+static void on_dmabuf_modifier(void *data, struct zwp_linux_dmabuf_v1 *dmabuf,
+                               uint32_t format, uint32_t mod_hi, uint32_t mod_lo) {
+    (void)dmabuf;
+    ShengWlDisplayCache *cache = (ShengWlDisplayCache *)data;
+    if (!is_tracked_fourcc(format)) return;
+    uint64_t mod = ((uint64_t)mod_hi << 32) | (uint64_t)mod_lo;
+    if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
+    for (uint32_t i = 0; i < cache->fmt_mod_count; i++) {
+        if (cache->fmt_mods[i].fourcc == format && cache->fmt_mods[i].mod == mod) return;
+    }
+    if (cache->fmt_mod_count < MAX_CACHED_MOD_PAIRS) {
+        cache->fmt_mods[cache->fmt_mod_count].fourcc = format;
+        cache->fmt_mods[cache->fmt_mod_count].mod = mod;
+        cache->fmt_mod_count++;
+    }
+}
+
+static const struct zwp_linux_dmabuf_v1_listener kDmabufListener = {
+    .format = on_dmabuf_format,
+    .modifier = on_dmabuf_modifier,
+};
+
+static void on_registry_global(void *data, struct wl_registry *reg, uint32_t name,
+                               const char *interface, uint32_t version) {
+    ShengWlDisplayCache *cache = (ShengWlDisplayCache *)data;
+    if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && !cache->dmabuf) {
+        uint32_t bind_ver = version >= 3 ? 3 : version;
+        if (bind_ver >= 2) {
+            cache->dmabuf = (struct zwp_linux_dmabuf_v1 *)wl_registry_bind(
+                reg, name, &zwp_linux_dmabuf_v1_interface, bind_ver);
+            if (cache->dmabuf) {
+                zwp_linux_dmabuf_v1_add_listener(cache->dmabuf, &kDmabufListener, cache);
+            }
+        }
+    }
+}
+
+static void on_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+
+static const struct wl_registry_listener kRegistryListener = {
+    .global = on_registry_global,
+    .global_remove = on_registry_remove,
+};
+
+static ShengWlDisplayCache *dpy_cache_acquire(struct wl_display *wl_dpy) {
+    if (!wl_dpy) return NULL;
+    int fd = wl_display_get_fd(wl_dpy);
+    int dpy_err = wl_display_get_error(wl_dpy);
+
+    pthread_mutex_lock(&g_dpy_cache_lock);
+    ShengWlDisplayCache **pp = &g_display_caches;
     while (*pp) {
-        if ((*pp)->instance == instance) {
-            WlSurfaceEntry *v = *pp;
-            *pp = v->next;
-            free(v);
-        } else {
+        ShengWlDisplayCache *e = *pp;
+        if (e->wl_dpy == wl_dpy) {
+            if (!e->invalid && e->wl_fd == fd && dpy_err == 0) {
+                e->refcount++;
+                pthread_mutex_unlock(&g_dpy_cache_lock);
+                return e;
+            }
+            /* Stale entry (reconnected fd or errored display): unlink so fresh one is created */
+            e->invalid = true;
+            e->in_list = false;
+            *pp = e->next;
+            e->next = NULL;
+            continue;
+        }
+        pp = &e->next;
+    }
+
+    ShengWlDisplayCache *fresh = (ShengWlDisplayCache *)calloc(1, sizeof(*fresh));
+    if (!fresh) {
+        pthread_mutex_unlock(&g_dpy_cache_lock);
+        return NULL;
+    }
+    fresh->wl_dpy = wl_dpy;
+    fresh->wl_fd = fd;
+    fresh->refcount = 1;
+    fresh->in_list = true;
+    pthread_mutex_init(&fresh->probe_lock, NULL);
+    fresh->next = g_display_caches;
+    g_display_caches = fresh;
+    pthread_mutex_unlock(&g_dpy_cache_lock);
+    return fresh;
+}
+
+static void dpy_cache_unref(ShengWlDisplayCache *cache) {
+    if (!cache) return;
+    pthread_mutex_lock(&g_dpy_cache_lock);
+    cache->refcount--;
+    if (cache->refcount > 0) {
+        pthread_mutex_unlock(&g_dpy_cache_lock);
+        return;
+    }
+    if (cache->in_list) {
+        ShengWlDisplayCache **pp = &g_display_caches;
+        while (*pp) {
+            if (*pp == cache) {
+                *pp = cache->next;
+                break;
+            }
             pp = &(*pp)->next;
         }
+        cache->in_list = false;
+        cache->next = NULL;
     }
-    pthread_mutex_unlock(&g_wsi_lock);
+    pthread_mutex_unlock(&g_dpy_cache_lock);
+
+    if (cache->dmabuf) zwp_linux_dmabuf_v1_destroy(cache->dmabuf);
+    if (cache->registry) wl_registry_destroy(cache->registry);
+    if (cache->dpy_wrap) wl_proxy_wrapper_destroy(cache->dpy_wrap);
+    if (cache->wl_queue) wl_event_queue_destroy(cache->wl_queue);
+    pthread_mutex_destroy(&cache->probe_lock);
+    free(cache);
 }
 
-static bool lookup_wl_surface(VkSurfaceKHR surface, struct wl_display **dpy_out, struct wl_surface **surf_out) {
-    bool found = false;
+static bool dpy_cache_get_dmabuf_and_mods(ShengWlDisplayCache *cache,
+                                          uint32_t drm_fourcc,
+                                          struct wl_event_queue *target_queue,
+                                          struct zwp_linux_dmabuf_v1 **dmabuf_wrap_out,
+                                          uint64_t *mods_out,
+                                          uint32_t *mod_cnt_out) {
+    *dmabuf_wrap_out = NULL;
+    *mod_cnt_out = 0;
+    if (!cache || !cache->wl_dpy || !target_queue) return false;
+    if (wl_display_get_error(cache->wl_dpy) != 0) return false;
+
+    pthread_mutex_lock(&cache->probe_lock);
+    if (wl_display_get_error(cache->wl_dpy) != 0) {
+        pthread_mutex_unlock(&cache->probe_lock);
+        return false;
+    }
+    if (!cache->probed) {
+        cache->wl_queue = wl_display_create_queue(cache->wl_dpy);
+        if (cache->wl_queue) {
+            cache->dpy_wrap = (struct wl_display *)wl_proxy_create_wrapper(cache->wl_dpy);
+            if (cache->dpy_wrap) {
+                wl_proxy_set_queue((struct wl_proxy *)cache->dpy_wrap, cache->wl_queue);
+                cache->registry = wl_display_get_registry(cache->dpy_wrap);
+                if (cache->registry) {
+                    wl_registry_add_listener(cache->registry, &kRegistryListener, cache);
+                    if (wl_display_roundtrip_queue(cache->wl_dpy, cache->wl_queue) >= 0 && cache->dmabuf) {
+                        /* Second roundtrip receives zwp_linux_dmabuf_v1 modifier events */
+                        if (wl_display_roundtrip_queue(cache->wl_dpy, cache->wl_queue) < 0) {
+                            zwp_linux_dmabuf_v1_destroy(cache->dmabuf);
+                            cache->dmabuf = NULL;
+                        }
+                    }
+                }
+            }
+        }
+        cache->probed = true;
+        WDBG("probed wl_display=%p dmabuf=%p cached_fmt_mods=%u",
+             (void *)cache->wl_dpy, (void *)cache->dmabuf, cache->fmt_mod_count);
+    }
+
+    if (!cache->dmabuf || wl_display_get_error(cache->wl_dpy) != 0) {
+        pthread_mutex_unlock(&cache->probe_lock);
+        return false;
+    }
+
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < cache->fmt_mod_count && cnt < MAX_KWIN_MODS; i++) {
+        if (cache->fmt_mods[i].fourcc == drm_fourcc) {
+            mods_out[cnt++] = cache->fmt_mods[i].mod;
+        }
+    }
+    *mod_cnt_out = cnt;
+
+    struct zwp_linux_dmabuf_v1 *wrap =
+        (struct zwp_linux_dmabuf_v1 *)wl_proxy_create_wrapper(cache->dmabuf);
+    if (wrap) {
+        wl_proxy_set_queue((struct wl_proxy *)wrap, target_queue);
+        *dmabuf_wrap_out = wrap;
+    }
+    pthread_mutex_unlock(&cache->probe_lock);
+    return wrap != NULL;
+}
+
+static void destroy_swapchain_impl(ShengWlSwapchain *sc) {
+    if (!sc) return;
+    if (sc->dev_fn.wait_fences) {
+        /* Ensure GPU has finished using any swapchain images before freeing */
+        for (uint32_t i = 0; i < sc->image_count; i++) {
+            if (sc->slots[i].present_fence && sc->slots[i].fence_submitted) {
+                sc->dev_fn.wait_fences(sc->device, 1, &sc->slots[i].present_fence, VK_TRUE, 500000000ULL);
+                sc->slots[i].fence_submitted = false;
+            }
+        }
+    }
+    if (sc->frame_cb) {
+        wl_callback_destroy(sc->frame_cb);
+        sc->frame_cb = NULL;
+    }
+    for (uint32_t i = 0; i < sc->image_count; i++) {
+        SwapSlot *s = &sc->slots[i];
+        if (s->wl_buf) wl_buffer_destroy(s->wl_buf);
+        if (s->present_fence) sc->dev_fn.destroy_fence(sc->device, s->present_fence, NULL);
+        if (s->image) sc->dev_fn.destroy_image(sc->device, s->image, NULL);
+        if (s->mem) sc->dev_fn.free_mem(sc->device, s->mem, NULL);
+    }
+    if (sc->surf_wrap) {
+        wl_proxy_wrapper_destroy(sc->surf_wrap);
+        sc->surf_wrap = NULL;
+    }
+    if (sc->wl_queue) {
+        wl_event_queue_destroy(sc->wl_queue);
+        sc->wl_queue = NULL;
+    }
+    if (sc->dpy_cache) {
+        dpy_cache_unref(sc->dpy_cache);
+        sc->dpy_cache = NULL;
+    }
+    pthread_mutex_destroy(&sc->lock);
+    free(sc);
+}
+
+static ShengWlSwapchain *find_swapchain_ref(VkSwapchainKHR handle) {
+    if (!handle) return NULL;
+    ShengWlSwapchain *found = NULL;
     pthread_mutex_lock(&g_wsi_lock);
-    for (WlSurfaceEntry *e = g_surfaces; e; e = e->next) {
-        if (e->surface == surface) {
-            *dpy_out = e->wl_dpy;
-            *surf_out = e->wl_surf;
-            found = true;
+    for (ShengWlSwapchain *sc = g_swapchains; sc; sc = sc->next) {
+        if ((VkSwapchainKHR)(uintptr_t)sc == handle) {
+            atomic_fetch_add_explicit(&sc->refcount, 1, memory_order_relaxed);
+            found = sc;
             break;
         }
     }
@@ -168,13 +439,212 @@ static bool lookup_wl_surface(VkSurfaceKHR surface, struct wl_display **dpy_out,
     return found;
 }
 
-static ShengWlSwapchain *find_swapchain(VkSwapchainKHR handle) {
-    if (!handle) return NULL;
-    ShengWlSwapchain *found = NULL;
+static void swapchain_unref(ShengWlSwapchain *sc) {
+    if (!sc) return;
+    if (atomic_fetch_sub_explicit(&sc->refcount, 1, memory_order_acq_rel) == 1) {
+        destroy_swapchain_impl(sc);
+    }
+}
+
+/*
+ * Synchronously retires a swapchain and detaches its wl_surface wrapper.
+ * Acquiring sc->lock acts as a full barrier against any concurrent
+ * acquire_next_image / queue_present call: once this returns, no thread can
+ * issue wl_surface_frame / attach / damage_buffer / commit on sc->surf_wrap.
+ */
+static void retire_swapchain_and_detach_surface(ShengWlSwapchain *sc, bool surface_dead) {
+    if (!sc) return;
+    if (surface_dead) {
+        atomic_store_explicit(&sc->surface_dead, true, memory_order_release);
+    }
+    atomic_store_explicit(&sc->retiring, true, memory_order_release);
+    pthread_mutex_lock(&sc->lock);
+    sc->retired = true;
+    if (sc->frame_cb) {
+        wl_callback_destroy(sc->frame_cb);
+        sc->frame_cb = NULL;
+    }
+    sc->frame_pending = false;
+    if (sc->surf_wrap) {
+        wl_proxy_wrapper_destroy(sc->surf_wrap);
+        sc->surf_wrap = NULL;
+    }
+    pthread_mutex_unlock(&sc->lock);
+}
+
+/*
+ * Pre-destroy barrier invoked by libShengDrmSyncFix before forwarding
+ * wl_surface_destroy() to libwayland-client.
+ */
+static void sheng_wsi_notify_wl_surface_destroyed(void *wl_surf_ptr) {
+    struct wl_surface *wl_surf = (struct wl_surface *)wl_surf_ptr;
+    if (!wl_surf) return;
+
+    ShengWlSwapchain *stack_list[16];
+    ShengWlSwapchain **to_retire = stack_list;
+    size_t cap = 16;
+    size_t cnt = 0;
+
     pthread_mutex_lock(&g_wsi_lock);
+    for (WlSurfaceEntry *e = g_surfaces; e; e = e->next) {
+        if (e->wl_surf == wl_surf) {
+            e->wl_surf_dead = true;
+            e->wl_surf = NULL;
+        }
+    }
     for (ShengWlSwapchain *sc = g_swapchains; sc; sc = sc->next) {
-        if ((VkSwapchainKHR)(uintptr_t)sc == handle) {
-            found = sc;
+        if (sc->wl_surf == wl_surf) {
+            atomic_store_explicit(&sc->surface_dead, true, memory_order_release);
+            atomic_store_explicit(&sc->retiring, true, memory_order_release);
+            if (cnt == cap) {
+                size_t new_cap = cap * 2;
+                ShengWlSwapchain **grown = (ShengWlSwapchain **)malloc(new_cap * sizeof(*grown));
+                if (grown) {
+                    memcpy(grown, to_retire, cnt * sizeof(*grown));
+                    if (to_retire != stack_list) free(to_retire);
+                    to_retire = grown;
+                    cap = new_cap;
+                }
+            }
+            if (cnt < cap) {
+                atomic_fetch_add_explicit(&sc->refcount, 1, memory_order_relaxed);
+                to_retire[cnt++] = sc;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_wsi_lock);
+
+    for (size_t i = 0; i < cnt; i++) {
+        WDBG("wl_surface=%p destroying -> retiring swapchain %p before WL_SURFACE_DESTROY",
+             (void *)wl_surf, (void *)to_retire[i]);
+        retire_swapchain_and_detach_surface(to_retire[i], true);
+        swapchain_unref(to_retire[i]);
+    }
+    if (to_retire != stack_list) {
+        free(to_retire);
+    }
+}
+
+void sheng_wsi_register_surface(VkInstance instance, VkSurfaceKHR surface,
+                                struct wl_display *display, struct wl_surface *wl_surf) {
+    if (!surface) return;
+    ensure_wl_destroy_hook_registered();
+
+    bool dead = (!display || !wl_surf);
+    ShengWlDisplayCache *dpy_cache = dead ? NULL : dpy_cache_acquire(display);
+    WlSurfaceEntry *e = (WlSurfaceEntry *)calloc(1, sizeof(*e));
+    if (!e) {
+        dpy_cache_unref(dpy_cache);
+        return;
+    }
+    e->instance = instance;
+    e->surface = surface;
+    e->wl_dpy = display;
+    e->wl_surf = wl_surf;
+    e->dpy_cache = dpy_cache;
+    e->wl_surf_dead = dead;
+    pthread_mutex_lock(&g_wsi_lock);
+    e->next = g_surfaces;
+    g_surfaces = e;
+    pthread_mutex_unlock(&g_wsi_lock);
+    WDBG("register wl_surface=%p wl_dpy=%p dead=%d -> VkSurface=%p",
+         (void *)wl_surf, (void *)display, dead ? 1 : 0, (void *)surface);
+}
+
+void sheng_wsi_unregister_surface(VkSurfaceKHR surface) {
+    if (!surface) return;
+
+    WlSurfaceEntry *removed = NULL;
+    ShengWlSwapchain *stack_list[16];
+    ShengWlSwapchain **to_retire = stack_list;
+    size_t cap = 16;
+    size_t cnt = 0;
+
+    pthread_mutex_lock(&g_wsi_lock);
+    WlSurfaceEntry **pp = &g_surfaces;
+    while (*pp) {
+        if ((*pp)->surface == surface) {
+            removed = *pp;
+            *pp = removed->next;
+            removed->next = NULL;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    for (ShengWlSwapchain *sc = g_swapchains; sc; sc = sc->next) {
+        if (sc->vk_surface == surface) {
+            atomic_store_explicit(&sc->surface_dead, true, memory_order_release);
+            atomic_store_explicit(&sc->retiring, true, memory_order_release);
+            if (cnt == cap) {
+                size_t new_cap = cap * 2;
+                ShengWlSwapchain **grown = (ShengWlSwapchain **)malloc(new_cap * sizeof(*grown));
+                if (grown) {
+                    memcpy(grown, to_retire, cnt * sizeof(*grown));
+                    if (to_retire != stack_list) free(to_retire);
+                    to_retire = grown;
+                    cap = new_cap;
+                }
+            }
+            if (cnt < cap) {
+                atomic_fetch_add_explicit(&sc->refcount, 1, memory_order_relaxed);
+                to_retire[cnt++] = sc;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_wsi_lock);
+
+    for (size_t i = 0; i < cnt; i++) {
+        retire_swapchain_and_detach_surface(to_retire[i], true);
+        swapchain_unref(to_retire[i]);
+    }
+    if (to_retire != stack_list) {
+        free(to_retire);
+    }
+    if (removed) {
+        dpy_cache_unref(removed->dpy_cache);
+        free(removed);
+    }
+}
+
+void sheng_wsi_cleanup_instance(VkInstance instance) {
+    WlSurfaceEntry *removed_list = NULL;
+    pthread_mutex_lock(&g_wsi_lock);
+    WlSurfaceEntry **pp = &g_surfaces;
+    while (*pp) {
+        if ((*pp)->instance == instance) {
+            WlSurfaceEntry *v = *pp;
+            *pp = v->next;
+            v->next = removed_list;
+            removed_list = v;
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+    pthread_mutex_unlock(&g_wsi_lock);
+
+    while (removed_list) {
+        WlSurfaceEntry *next = removed_list->next;
+        dpy_cache_unref(removed_list->dpy_cache);
+        free(removed_list);
+        removed_list = next;
+    }
+}
+
+static bool lookup_wl_surface(VkSurfaceKHR surface,
+                              struct wl_display **dpy_out,
+                              struct wl_surface **surf_out,
+                              bool *dead_out) {
+    bool found = false;
+    *dpy_out = NULL;
+    *surf_out = NULL;
+    *dead_out = false;
+    pthread_mutex_lock(&g_wsi_lock);
+    for (WlSurfaceEntry *e = g_surfaces; e; e = e->next) {
+        if (e->surface == surface) {
+            *dpy_out = e->wl_dpy;
+            *surf_out = e->wl_surf;
+            *dead_out = e->wl_surf_dead;
+            found = true;
             break;
         }
     }
@@ -202,6 +672,7 @@ static uint32_t vk_format_to_drm_fourcc(VkFormat fmt, VkCompositeAlphaFlagBitsKH
 
 /* Thread-safe Wayland queue wait with bounded millisecond timeout */
 static int wl_wait_queue_ms(struct wl_display *dpy, struct wl_event_queue *queue, int timeout_ms) {
+    if (wl_display_get_error(dpy) != 0) return -1;
     while (wl_display_prepare_read_queue(dpy, queue) != 0) {
         if (wl_display_dispatch_queue_pending(dpy, queue) < 0) return -1;
         return 1;
@@ -217,60 +688,13 @@ static int wl_wait_queue_ms(struct wl_display *dpy, struct wl_event_queue *queue
     int pr = poll(&pfd, 1, timeout_ms);
     if (pr > 0) {
         if (wl_display_read_events(dpy) < 0) return -1;
-        wl_display_dispatch_queue_pending(dpy, queue);
+        if (wl_display_dispatch_queue_pending(dpy, queue) < 0) return -1;
         return 1;
     }
     wl_display_cancel_read(dpy);
+    if (pr < 0 && errno != EINTR) return -1;
     return 0;
 }
-
-static void on_dmabuf_format(void *data, struct zwp_linux_dmabuf_v1 *dmabuf, uint32_t format) {
-    (void)data; (void)dmabuf; (void)format;
-}
-
-static void on_dmabuf_modifier(void *data, struct zwp_linux_dmabuf_v1 *dmabuf,
-                               uint32_t format, uint32_t mod_hi, uint32_t mod_lo) {
-    (void)dmabuf;
-    ShengWlSwapchain *sc = (ShengWlSwapchain *)data;
-    if (format != sc->drm_fourcc) return;
-    uint64_t mod = ((uint64_t)mod_hi << 32) | (uint64_t)mod_lo;
-    if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
-    for (uint32_t i = 0; i < sc->kwin_mod_count; i++) {
-        if (sc->kwin_mods[i] == mod) return;
-    }
-    if (sc->kwin_mod_count < MAX_KWIN_MODS) {
-        sc->kwin_mods[sc->kwin_mod_count++] = mod;
-    }
-}
-
-static const struct zwp_linux_dmabuf_v1_listener kDmabufListener = {
-    .format = on_dmabuf_format,
-    .modifier = on_dmabuf_modifier,
-};
-
-static void on_registry_global(void *data, struct wl_registry *reg, uint32_t name,
-                               const char *interface, uint32_t version) {
-    ShengWlSwapchain *sc = (ShengWlSwapchain *)data;
-    if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && !sc->dmabuf) {
-        uint32_t bind_ver = version >= 3 ? 3 : version;
-        if (bind_ver >= 2) {
-            sc->dmabuf = (struct zwp_linux_dmabuf_v1 *)wl_registry_bind(
-                reg, name, &zwp_linux_dmabuf_v1_interface, bind_ver);
-            if (sc->dmabuf) {
-                zwp_linux_dmabuf_v1_add_listener(sc->dmabuf, &kDmabufListener, sc);
-            }
-        }
-    }
-}
-
-static void on_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
-    (void)data; (void)reg; (void)name;
-}
-
-static const struct wl_registry_listener kRegistryListener = {
-    .global = on_registry_global,
-    .global_remove = on_registry_remove,
-};
 
 static void on_buffer_release(void *data, struct wl_buffer *buf) {
     (void)buf;
@@ -306,36 +730,6 @@ static VkFormatFeatureFlags required_features_for_usage(VkImageUsageFlags usage)
     return f;
 }
 
-static void destroy_swapchain_impl(ShengWlSwapchain *sc) {
-    if (!sc) return;
-    if (sc->dev_fn.dev_wait_idle) {
-        /* Ensure GPU has finished using any swapchain images before freeing */
-        for (uint32_t i = 0; i < sc->image_count; i++) {
-            if (sc->slots[i].present_fence && sc->slots[i].fence_submitted) {
-                sc->dev_fn.wait_fences(sc->device, 1, &sc->slots[i].present_fence, VK_TRUE, 500000000ULL);
-            }
-        }
-    }
-    if (sc->frame_cb) {
-        wl_callback_destroy(sc->frame_cb);
-        sc->frame_cb = NULL;
-    }
-    for (uint32_t i = 0; i < sc->image_count; i++) {
-        SwapSlot *s = &sc->slots[i];
-        if (s->wl_buf) wl_buffer_destroy(s->wl_buf);
-        if (s->present_fence) sc->dev_fn.destroy_fence(sc->device, s->present_fence, NULL);
-        if (s->image) sc->dev_fn.destroy_image(sc->device, s->image, NULL);
-        if (s->mem) sc->dev_fn.free_mem(sc->device, s->mem, NULL);
-    }
-    if (sc->dmabuf) zwp_linux_dmabuf_v1_destroy(sc->dmabuf);
-    if (sc->registry) wl_registry_destroy(sc->registry);
-    if (sc->surf_wrap) wl_proxy_wrapper_destroy(sc->surf_wrap);
-    if (sc->dpy_wrap) wl_proxy_wrapper_destroy(sc->dpy_wrap);
-    if (sc->wl_queue) wl_event_queue_destroy(sc->wl_queue);
-    pthread_mutex_destroy(&sc->lock);
-    free(sc);
-}
-
 void sheng_wsi_cleanup_device(VkDevice device) {
     ShengWlSwapchain *to_free = NULL;
     pthread_mutex_lock(&g_wsi_lock);
@@ -345,6 +739,7 @@ void sheng_wsi_cleanup_device(VkDevice device) {
             ShengWlSwapchain *v = *pp;
             *pp = v->next;
             v->next = to_free;
+            atomic_store_explicit(&v->retiring, true, memory_order_release);
             to_free = v;
         } else {
             pp = &(*pp)->next;
@@ -353,7 +748,9 @@ void sheng_wsi_cleanup_device(VkDevice device) {
     pthread_mutex_unlock(&g_wsi_lock);
     while (to_free) {
         ShengWlSwapchain *next = to_free->next;
-        destroy_swapchain_impl(to_free);
+        to_free->next = NULL;
+        retire_swapchain_and_detach_surface(to_free, false);
+        swapchain_unref(to_free);
         to_free = next;
     }
 }
@@ -377,11 +774,20 @@ VkResult sheng_wsi_create_swapchain(const ShengWsiInstFuncs *inst_fn,
     if (!inst_fn || !dev_fn || !pCreateInfo || !pSwapchain) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (!pCreateInfo->surface) {
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
 
     struct wl_display *wl_dpy = NULL;
     struct wl_surface *wl_surf = NULL;
-    if (!wsi_dmabuf_enabled() || !dev_fn->dmabuf_wsi_ready ||
-        !lookup_wl_surface(pCreateInfo->surface, &wl_dpy, &wl_surf)) {
+    bool surf_dead = false;
+    bool tracked = lookup_wl_surface(pCreateInfo->surface, &wl_dpy, &wl_surf, &surf_dead);
+    if (tracked && (surf_dead || !wl_surf || !wl_dpy || wl_display_get_error(wl_dpy) != 0)) {
+        WDBG("create_swapchain on dead/errored surface %p -> VK_ERROR_SURFACE_LOST_KHR",
+             (void *)pCreateInfo->surface);
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    if (!wsi_dmabuf_enabled() || !dev_fn->dmabuf_wsi_ready || !tracked) {
         return dev_fn->next_create_swapchain(dev_fn->device, pCreateInfo, pAllocator, pSwapchain);
     }
 
@@ -393,30 +799,35 @@ VkResult sheng_wsi_create_swapchain(const ShengWsiInstFuncs *inst_fn,
     ShengWlSwapchain *sc = (ShengWlSwapchain *)calloc(1, sizeof(*sc));
     if (!sc) return VK_ERROR_OUT_OF_HOST_MEMORY;
     pthread_mutex_init(&sc->lock, NULL);
+    atomic_init(&sc->refcount, 1);
+    atomic_init(&sc->retiring, false);
+    atomic_init(&sc->surface_dead, false);
     sc->device = dev_fn->device;
+    sc->vk_surface = pCreateInfo->surface;
     sc->dev_fn = *dev_fn;
     sc->wl_dpy = wl_dpy;
+    sc->wl_surf = wl_surf;
     sc->width = pCreateInfo->imageExtent.width;
     sc->height = pCreateInfo->imageExtent.height;
     sc->drm_fourcc = drm_fourcc;
     sc->present_mode = pCreateInfo->presentMode;
     sc->dev_fn.get_device_queue(dev_fn->device, dev_fn->gfx_queue_family, 0, &sc->gfx_queue);
 
+    struct zwp_linux_dmabuf_v1 *dmabuf_wrap = NULL;
+
+    sc->dpy_cache = dpy_cache_acquire(wl_dpy);
+    if (!sc->dpy_cache) goto fallback;
     sc->wl_queue = wl_display_create_queue(wl_dpy);
     if (!sc->wl_queue) goto fallback;
-    sc->dpy_wrap = (struct wl_display *)wl_proxy_create_wrapper(wl_dpy);
-    sc->surf_wrap = (struct wl_surface *)wl_proxy_create_wrapper(wl_surf);
-    if (!sc->dpy_wrap || !sc->surf_wrap) goto fallback;
-    wl_proxy_set_queue((struct wl_proxy *)sc->dpy_wrap, sc->wl_queue);
-    wl_proxy_set_queue((struct wl_proxy *)sc->surf_wrap, sc->wl_queue);
 
-    sc->registry = wl_display_get_registry(sc->dpy_wrap);
-    if (!sc->registry) goto fallback;
-    wl_registry_add_listener(sc->registry, &kRegistryListener, sc);
-    if (wl_display_roundtrip_queue(wl_dpy, sc->wl_queue) < 0) goto fallback;
-    if (!sc->dmabuf) goto fallback;
-    /* Second roundtrip receives zwp_linux_dmabuf_v1 modifier events */
-    if (wl_display_roundtrip_queue(wl_dpy, sc->wl_queue) < 0) goto fallback;
+    if (!dpy_cache_get_dmabuf_and_mods(sc->dpy_cache, drm_fourcc, sc->wl_queue,
+                                       &dmabuf_wrap, sc->kwin_mods, &sc->kwin_mod_count)) {
+        if (wl_display_get_error(wl_dpy) != 0) {
+            destroy_swapchain_impl(sc);
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+        goto fallback;
+    }
 
     /* Intersect KWin advertised modifiers with Turnip supported single-plane modifiers */
     VkDrmFormatModifierPropertiesEXT tu_mods[16];
@@ -583,7 +994,7 @@ VkResult sheng_wsi_create_swapchain(const ShengWsiInstFuncs *inst_fn,
             goto fallback;
         }
 
-        struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(sc->dmabuf);
+        struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(dmabuf_wrap);
         if (!params) {
             close(dmabuf_fd);
             goto fallback;
@@ -608,20 +1019,47 @@ VkResult sheng_wsi_create_swapchain(const ShengWsiInstFuncs *inst_fn,
         }
     }
 
-    if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
-        ShengWlSwapchain *old = find_swapchain(pCreateInfo->oldSwapchain);
-        if (old) {
-            pthread_mutex_lock(&old->lock);
-            old->retired = true;
-            pthread_mutex_unlock(&old->lock);
-        }
-    }
+    wl_proxy_wrapper_destroy(dmabuf_wrap);
+    dmabuf_wrap = NULL;
 
+    /*
+     * Atomically verify wl_surf is still alive, create surf_wrap, and publish sc
+     * on g_swapchains under g_wsi_lock so sheng_wsi_notify_wl_surface_destroyed()
+     * cannot race between wrapper creation and list insertion.
+     */
     sc->last_acquired = img_cnt - 1;
     pthread_mutex_lock(&g_wsi_lock);
+    bool surface_still_alive = false;
+    for (WlSurfaceEntry *e = g_surfaces; e; e = e->next) {
+        if (e->surface == pCreateInfo->surface && !e->wl_surf_dead && e->wl_surf == wl_surf) {
+            surface_still_alive = true;
+            break;
+        }
+    }
+    if (!surface_still_alive || wl_display_get_error(wl_dpy) != 0) {
+        pthread_mutex_unlock(&g_wsi_lock);
+        WDBG("surface %p died during create_swapchain -> VK_ERROR_SURFACE_LOST_KHR",
+             (void *)pCreateInfo->surface);
+        destroy_swapchain_impl(sc);
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    sc->surf_wrap = (struct wl_surface *)wl_proxy_create_wrapper(wl_surf);
+    if (!sc->surf_wrap) {
+        pthread_mutex_unlock(&g_wsi_lock);
+        goto fallback;
+    }
+    wl_proxy_set_queue((struct wl_proxy *)sc->surf_wrap, sc->wl_queue);
     sc->next = g_swapchains;
     g_swapchains = sc;
     pthread_mutex_unlock(&g_wsi_lock);
+
+    if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
+        ShengWlSwapchain *old = find_swapchain_ref(pCreateInfo->oldSwapchain);
+        if (old) {
+            retire_swapchain_and_detach_surface(old, false);
+            swapchain_unref(old);
+        }
+    }
 
     *pSwapchain = (VkSwapchainKHR)(uintptr_t)sc;
     WDBG("created zero-copy dmabuf swapchain %p: %ux%u fourcc=%.4s mod=0x%llx imgs=%u mode=%d",
@@ -630,7 +1068,21 @@ VkResult sheng_wsi_create_swapchain(const ShengWsiInstFuncs *inst_fn,
     return VK_SUCCESS;
 
 fallback:
+    if (dmabuf_wrap) {
+        wl_proxy_wrapper_destroy(dmabuf_wrap);
+    }
     destroy_swapchain_impl(sc);
+    {
+        struct wl_display *cur_dpy = NULL;
+        struct wl_surface *cur_surf = NULL;
+        bool cur_dead = false;
+        if (!lookup_wl_surface(pCreateInfo->surface, &cur_dpy, &cur_surf, &cur_dead) ||
+            cur_dead || !cur_surf || !cur_dpy || wl_display_get_error(cur_dpy) != 0) {
+            WDBG("fallback aborted: surface %p dead/lost -> VK_ERROR_SURFACE_LOST_KHR",
+                 (void *)pCreateInfo->surface);
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+    }
     return dev_fn->next_create_swapchain(dev_fn->device, pCreateInfo, pAllocator, pSwapchain);
 }
 
@@ -646,13 +1098,16 @@ bool sheng_wsi_destroy_swapchain(const ShengWsiDevFuncs *dev_fn,
         if ((VkSwapchainKHR)(uintptr_t)(*pp) == swapchain) {
             victim = *pp;
             *pp = victim->next;
+            victim->next = NULL;
+            atomic_store_explicit(&victim->retiring, true, memory_order_release);
             break;
         }
         pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_wsi_lock);
     if (!victim) return false;
-    destroy_swapchain_impl(victim);
+    retire_swapchain_and_detach_surface(victim, false);
+    swapchain_unref(victim);
     return true;
 }
 
@@ -660,14 +1115,16 @@ bool sheng_wsi_get_swapchain_images(VkSwapchainKHR swapchain,
                                     uint32_t *pSwapchainImageCount,
                                     VkImage *pSwapchainImages,
                                     VkResult *out_res) {
-    ShengWlSwapchain *sc = find_swapchain(swapchain);
+    ShengWlSwapchain *sc = find_swapchain_ref(swapchain);
     if (!sc) return false;
     if (!pSwapchainImageCount) {
+        swapchain_unref(sc);
         *out_res = VK_ERROR_INITIALIZATION_FAILED;
         return true;
     }
     if (!pSwapchainImages) {
         *pSwapchainImageCount = sc->image_count;
+        swapchain_unref(sc);
         *out_res = VK_SUCCESS;
         return true;
     }
@@ -678,7 +1135,16 @@ bool sheng_wsi_get_swapchain_images(VkSwapchainKHR swapchain,
     }
     *pSwapchainImageCount = n;
     *out_res = (n < sc->image_count) ? VK_INCOMPLETE : VK_SUCCESS;
+    swapchain_unref(sc);
     return true;
+}
+
+static VkResult retired_result_locked(ShengWlSwapchain *sc) {
+    if (atomic_load_explicit(&sc->surface_dead, memory_order_acquire) ||
+        wl_display_get_error(sc->wl_dpy) != 0) {
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    return VK_ERROR_OUT_OF_DATE_KHR;
 }
 
 bool sheng_wsi_acquire_next_image(const ShengWsiDevFuncs *dev_fn,
@@ -688,13 +1154,16 @@ bool sheng_wsi_acquire_next_image(const ShengWsiDevFuncs *dev_fn,
                                   VkFence fence,
                                   uint32_t *pImageIndex,
                                   VkResult *out_res) {
-    ShengWlSwapchain *sc = find_swapchain(swapchain);
+    ShengWlSwapchain *sc = find_swapchain_ref(swapchain);
     if (!sc) return false;
 
     pthread_mutex_lock(&sc->lock);
-    if (sc->retired) {
+    if (sc->retired || atomic_load_explicit(&sc->retiring, memory_order_acquire) ||
+        !sc->surf_wrap || wl_display_get_error(sc->wl_dpy) != 0) {
+        VkResult res = retired_result_locked(sc);
         pthread_mutex_unlock(&sc->lock);
-        *out_res = VK_ERROR_OUT_OF_DATE_KHR;
+        swapchain_unref(sc);
+        *out_res = res;
         return true;
     }
 
@@ -704,7 +1173,20 @@ bool sheng_wsi_acquire_next_image(const ShengWsiDevFuncs *dev_fn,
     uint64_t start_ns = (uint64_t)start_ts.tv_sec * 1000000000ULL + (uint64_t)start_ts.tv_nsec;
 
     for (;;) {
-        wl_display_dispatch_queue_pending(sc->wl_dpy, sc->wl_queue);
+        if (sc->retired || atomic_load_explicit(&sc->retiring, memory_order_acquire) ||
+            !sc->surf_wrap || wl_display_get_error(sc->wl_dpy) != 0) {
+            VkResult res = retired_result_locked(sc);
+            pthread_mutex_unlock(&sc->lock);
+            swapchain_unref(sc);
+            *out_res = res;
+            return true;
+        }
+        if (wl_display_dispatch_queue_pending(sc->wl_dpy, sc->wl_queue) < 0) {
+            pthread_mutex_unlock(&sc->lock);
+            swapchain_unref(sc);
+            *out_res = VK_ERROR_SURFACE_LOST_KHR;
+            return true;
+        }
         for (uint32_t step = 1; step <= sc->image_count; step++) {
             uint32_t idx = (sc->last_acquired + step) % sc->image_count;
             if (!sc->slots[idx].busy_by_compositor && !sc->slots[idx].acquired) {
@@ -716,6 +1198,7 @@ bool sheng_wsi_acquire_next_image(const ShengWsiDevFuncs *dev_fn,
 
         if (timeout == 0) {
             pthread_mutex_unlock(&sc->lock);
+            swapchain_unref(sc);
             *out_res = VK_NOT_READY;
             return true;
         }
@@ -723,10 +1206,11 @@ bool sheng_wsi_acquire_next_image(const ShengWsiDevFuncs *dev_fn,
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
         uint64_t elapsed = now_ns - start_ns;
-        int wait_ms = 50;
+        int wait_ms = 10;
         if (timeout != UINT64_MAX) {
             if (elapsed >= timeout) {
                 pthread_mutex_unlock(&sc->lock);
+                swapchain_unref(sc);
                 *out_res = VK_TIMEOUT;
                 return true;
             }
@@ -736,6 +1220,7 @@ bool sheng_wsi_acquire_next_image(const ShengWsiDevFuncs *dev_fn,
         }
         if (wl_wait_queue_ms(sc->wl_dpy, sc->wl_queue, wait_ms) < 0) {
             pthread_mutex_unlock(&sc->lock);
+            swapchain_unref(sc);
             *out_res = VK_ERROR_SURFACE_LOST_KHR;
             return true;
         }
@@ -743,9 +1228,31 @@ bool sheng_wsi_acquire_next_image(const ShengWsiDevFuncs *dev_fn,
 
     SwapSlot *slot = &sc->slots[chosen];
     if (slot->fence_submitted) {
-        dev_fn->wait_fences(sc->device, 1, &slot->present_fence, VK_TRUE, 1000000000ULL);
-        slot->fence_submitted = false;
+        for (int attempt = 0; attempt < 20; attempt++) {
+            if (atomic_load_explicit(&sc->retiring, memory_order_acquire)) {
+                VkResult res = retired_result_locked(sc);
+                pthread_mutex_unlock(&sc->lock);
+                swapchain_unref(sc);
+                *out_res = res;
+                return true;
+            }
+            VkResult wr = dev_fn->wait_fences(sc->device, 1, &slot->present_fence, VK_TRUE, 50000000ULL);
+            if (wr != VK_TIMEOUT) {
+                slot->fence_submitted = false;
+                break;
+            }
+        }
     }
+
+    if (sc->retired || atomic_load_explicit(&sc->retiring, memory_order_acquire) ||
+        !sc->surf_wrap || wl_display_get_error(sc->wl_dpy) != 0) {
+        VkResult res = retired_result_locked(sc);
+        pthread_mutex_unlock(&sc->lock);
+        swapchain_unref(sc);
+        *out_res = res;
+        return true;
+    }
+
     slot->acquired = true;
     sc->last_acquired = (uint32_t)chosen;
     *pImageIndex = (uint32_t)chosen;
@@ -762,6 +1269,7 @@ bool sheng_wsi_acquire_next_image(const ShengWsiDevFuncs *dev_fn,
     }
 
     pthread_mutex_unlock(&sc->lock);
+    swapchain_unref(sc);
     *out_res = VK_SUCCESS;
     return true;
 }
@@ -796,12 +1304,17 @@ bool sheng_wsi_queue_present(const ShengWsiDevFuncs *dev_fn,
 
     /* Check if any swapchain in pPresentInfo belongs to us */
     bool any_ours = false;
-    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
-        if (find_swapchain(pPresentInfo->pSwapchains[i]) != NULL) {
-            any_ours = true;
-            break;
+    pthread_mutex_lock(&g_wsi_lock);
+    for (uint32_t i = 0; i < pPresentInfo->swapchainCount && !any_ours; i++) {
+        VkSwapchainKHR h = pPresentInfo->pSwapchains[i];
+        for (ShengWlSwapchain *sc = g_swapchains; sc; sc = sc->next) {
+            if ((VkSwapchainKHR)(uintptr_t)sc == h) {
+                any_ours = true;
+                break;
+            }
         }
     }
+    pthread_mutex_unlock(&g_wsi_lock);
     if (!any_ours) return false;
 
     const VkPresentRegionsKHR *regions = find_present_regions(pPresentInfo->pNext);
@@ -810,7 +1323,7 @@ bool sheng_wsi_queue_present(const ShengWsiDevFuncs *dev_fn,
     bool consumed_wait_sems = false;
 
     for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
-        ShengWlSwapchain *sc = find_swapchain(pPresentInfo->pSwapchains[i]);
+        ShengWlSwapchain *sc = find_swapchain_ref(pPresentInfo->pSwapchains[i]);
         if (!sc) {
             /* Forward any non-Wayland swapchain in a mixed present */
             VkPresentInfoKHR sub = *pPresentInfo;
@@ -831,10 +1344,16 @@ bool sheng_wsi_queue_present(const ShengWsiDevFuncs *dev_fn,
 
         uint32_t idx = pPresentInfo->pImageIndices[i];
         pthread_mutex_lock(&sc->lock);
-        if (sc->retired || idx >= sc->image_count) {
+        if (sc->retired || atomic_load_explicit(&sc->retiring, memory_order_acquire) ||
+            !sc->surf_wrap || idx >= sc->image_count || wl_display_get_error(sc->wl_dpy) != 0) {
+            VkResult res = (idx >= sc->image_count) ? VK_ERROR_OUT_OF_DATE_KHR : retired_result_locked(sc);
+            if (pfence && i < pfence->swapchainCount && pfence->pFences && pfence->pFences[i] != VK_NULL_HANDLE) {
+                dev_fn->queue_submit(queue, 0, NULL, pfence->pFences[i]);
+            }
             pthread_mutex_unlock(&sc->lock);
-            if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
-            overall = VK_ERROR_OUT_OF_DATE_KHR;
+            swapchain_unref(sc);
+            if (pPresentInfo->pResults) pPresentInfo->pResults[i] = res;
+            if (overall == VK_SUCCESS) overall = res;
             continue;
         }
 
@@ -866,20 +1385,44 @@ bool sheng_wsi_queue_present(const ShengWsiDevFuncs *dev_fn,
         consumed_wait_sems = true;
         if (stages != stage_stack) free(stages);
 
+        bool aborted = false;
+        VkResult abort_res = VK_ERROR_OUT_OF_DATE_KHR;
+
         if (sub_res == VK_SUCCESS) {
             slot->fence_submitted = true;
-            dev_fn->wait_fences(sc->device, 1, &slot->present_fence, VK_TRUE, 1000000000ULL);
-            slot->fence_submitted = false;
+            for (int attempt = 0; attempt < 20; attempt++) {
+                if (atomic_load_explicit(&sc->retiring, memory_order_acquire)) {
+                    aborted = true;
+                    abort_res = retired_result_locked(sc);
+                    break;
+                }
+                VkResult wr = dev_fn->wait_fences(sc->device, 1, &slot->present_fence, VK_TRUE, 50000000ULL);
+                if (wr != VK_TIMEOUT) {
+                    slot->fence_submitted = false;
+                    break;
+                }
+            }
         }
 
         /* For FIFO present mode, pace commits against KWin's wl_surface_frame VSync callback */
-        if (sc->present_mode == VK_PRESENT_MODE_FIFO_KHR ||
-            sc->present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
+        if (!aborted &&
+            (sc->present_mode == VK_PRESENT_MODE_FIFO_KHR ||
+             sc->present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
             struct timespec t0;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             uint64_t t0_ns = (uint64_t)t0.tv_sec * 1000000000ULL + (uint64_t)t0.tv_nsec;
             while (sc->frame_pending) {
-                wl_display_dispatch_queue_pending(sc->wl_dpy, sc->wl_queue);
+                if (sc->retired || atomic_load_explicit(&sc->retiring, memory_order_acquire) ||
+                    !sc->surf_wrap || wl_display_get_error(sc->wl_dpy) != 0) {
+                    aborted = true;
+                    abort_res = retired_result_locked(sc);
+                    break;
+                }
+                if (wl_display_dispatch_queue_pending(sc->wl_dpy, sc->wl_queue) < 0) {
+                    aborted = true;
+                    abort_res = VK_ERROR_SURFACE_LOST_KHR;
+                    break;
+                }
                 if (!sc->frame_pending) break;
                 struct timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
@@ -888,15 +1431,45 @@ bool sheng_wsi_queue_present(const ShengWsiDevFuncs *dev_fn,
                     /* Surface likely occluded/minimized; don't stall app indefinitely */
                     break;
                 }
-                int r = wl_wait_queue_ms(sc->wl_dpy, sc->wl_queue, (int)(80 - el_ms));
-                if (r < 0) break;
-            }
-            if (!sc->frame_pending) {
-                sc->frame_cb = wl_surface_frame(sc->surf_wrap);
-                if (sc->frame_cb) {
-                    sc->frame_pending = true;
-                    wl_callback_add_listener(sc->frame_cb, &kFrameListener, sc);
+                int slice_ms = (int)(80 - el_ms);
+                if (slice_ms > 10) slice_ms = 10;
+                if (slice_ms < 1) slice_ms = 1;
+                int r = wl_wait_queue_ms(sc->wl_dpy, sc->wl_queue, slice_ms);
+                if (r < 0) {
+                    aborted = true;
+                    abort_res = VK_ERROR_SURFACE_LOST_KHR;
+                    break;
                 }
+            }
+        }
+
+        /* Final check right before issuing any wl_surface_* protocol requests */
+        if (!aborted &&
+            (sc->retired || atomic_load_explicit(&sc->retiring, memory_order_acquire) ||
+             !sc->surf_wrap || wl_display_get_error(sc->wl_dpy) != 0)) {
+            aborted = true;
+            abort_res = retired_result_locked(sc);
+        }
+
+        if (aborted) {
+            slot->acquired = false;
+            if (pfence && i < pfence->swapchainCount && pfence->pFences && pfence->pFences[i] != VK_NULL_HANDLE) {
+                dev_fn->queue_submit(queue, 0, NULL, pfence->pFences[i]);
+            }
+            pthread_mutex_unlock(&sc->lock);
+            swapchain_unref(sc);
+            if (pPresentInfo->pResults) pPresentInfo->pResults[i] = abort_res;
+            if (overall == VK_SUCCESS) overall = abort_res;
+            continue;
+        }
+
+        if ((sc->present_mode == VK_PRESENT_MODE_FIFO_KHR ||
+             sc->present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) &&
+            !sc->frame_pending) {
+            sc->frame_cb = wl_surface_frame(sc->surf_wrap);
+            if (sc->frame_cb) {
+                sc->frame_pending = true;
+                wl_callback_add_listener(sc->frame_cb, &kFrameListener, sc);
             }
         }
 
@@ -918,14 +1491,20 @@ bool sheng_wsi_queue_present(const ShengWsiDevFuncs *dev_fn,
         slot->acquired = false;
         slot->busy_by_compositor = true;
         wl_surface_commit(sc->surf_wrap);
-        wl_display_flush(sc->wl_dpy);
+        VkResult pres_res = VK_SUCCESS;
+        if ((wl_display_flush(sc->wl_dpy) < 0 && errno != EAGAIN) ||
+            wl_display_get_error(sc->wl_dpy) != 0) {
+            pres_res = VK_ERROR_SURFACE_LOST_KHR;
+        }
 
         if (pfence && i < pfence->swapchainCount && pfence->pFences && pfence->pFences[i] != VK_NULL_HANDLE) {
             dev_fn->queue_submit(queue, 0, NULL, pfence->pFences[i]);
         }
 
-        if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_SUCCESS;
+        if (pPresentInfo->pResults) pPresentInfo->pResults[i] = pres_res;
+        if (overall == VK_SUCCESS && pres_res != VK_SUCCESS) overall = pres_res;
         pthread_mutex_unlock(&sc->lock);
+        swapchain_unref(sc);
     }
 
     *out_res = overall;

@@ -1,0 +1,86 @@
+From 0a40368821fbdec7da31e8d45ed09716336e6988 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 21:08:52 +0800
+Subject: [PATCH 4/6] WMShell: sync PipDisplayLayoutState on display config
+ change and PiP entry
+
+Change-Id: Ia9cdc7ad1da9d41228d0008f579f5781149483f8
+---
+ .../wm/shell/pip2/phone/PipController.java    | 15 ++++++++++
+ .../wm/shell/pip2/phone/PipTransition.java    | 28 +++++++++++--------
+ 2 files changed, 31 insertions(+), 12 deletions(-)
+
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/phone/PipController.java b/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/phone/PipController.java
+index 534ecf1..bd8f220 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/phone/PipController.java
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/phone/PipController.java
+@@ -419,6 +419,21 @@ public class PipController implements ConfigurationChangeListener,
+         setDisplayLayout(mDisplayController.getDisplayLayout(displayId));
+     }
+ 
++    @Override
++    public void onDisplayConfigurationChanged(int displayId, Configuration newConfig) {
++        if (displayId != mPipDisplayLayoutState.getDisplayId()) {
++            return;
++        }
++        if (!mPipTransitionState.isInPip()
++                && !mPipTransitionState.isEnterPipScheduled()
++                && !mPipTransitionState.isInSwipePipToHomeTransition()) {
++            final DisplayLayout layout = mDisplayController.getDisplayLayout(displayId);
++            if (layout != null) {
++                setDisplayLayout(layout);
++            }
++        }
++    }
++
+     @Override
+     public void onDisplayRemoved(int displayId) {
+         // If PiP was active on an external display that is removed, clean up states and set
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/phone/PipTransition.java b/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/phone/PipTransition.java
+index 3071f3c..81dfb99 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/phone/PipTransition.java
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/phone/PipTransition.java
+@@ -905,23 +905,27 @@ public class PipTransition extends PipTransitionController implements
+         final ActivityManager.RunningTaskInfo pipTask = pipChange.getTaskInfo();
+         mPipTransitionState.setPipCandidateTaskInfo(pipTask);
+ 
+-        PictureInPictureParams pipParams = pipTask.pictureInPictureParams;
+-        mPipTaskListener.setPictureInPictureParams(pipParams);
+-        mPipBoundsState.setBoundsStateForEntry(pipTask.topActivity, pipTask.topActivityInfo,
+-                pipParams, mPipBoundsAlgorithm);
+-
+-        // If PiP is enabled on Connected Displays, update PipDisplayLayoutState to have the correct
+-        // display info that PiP is entering in.
+-        if (mPipDesktopState.isConnectedDisplaysPipEnabled()
+-                && pipTask.displayId != mPipDisplayLayoutState.getDisplayId()) {
+-            final DisplayLayout displayLayout = mDisplayController.getDisplayLayout(
+-                    pipTask.displayId);
++        // Ensure PipDisplayLayoutState reflects the active display's latest layout before computing
++        // entry min/max specs and destination bounds (skipping swipe-to-home which rotated it).
++        if (!mPipTransitionState.isInSwipePipToHomeTransition()) {
++            final int targetDisplayId = mPipDesktopState.isConnectedDisplaysPipEnabled()
++                    ? pipTask.displayId
++                    : mPipDisplayLayoutState.getDisplayId();
++            final DisplayLayout displayLayout = mDisplayController.getDisplayLayout(targetDisplayId);
+             if (displayLayout != null) {
+-                mPipDisplayLayoutState.setDisplayId(pipTask.displayId);
++                if (mPipDesktopState.isConnectedDisplaysPipEnabled()
++                        && pipTask.displayId != mPipDisplayLayoutState.getDisplayId()) {
++                    mPipDisplayLayoutState.setDisplayId(pipTask.displayId);
++                }
+                 mPipDisplayLayoutState.setDisplayLayout(displayLayout);
+             }
+         }
+ 
++        PictureInPictureParams pipParams = pipTask.pictureInPictureParams;
++        mPipTaskListener.setPictureInPictureParams(pipParams);
++        mPipBoundsState.setBoundsStateForEntry(pipTask.topActivity, pipTask.topActivityInfo,
++                pipParams, mPipBoundsAlgorithm);
++
+         if (!mPipTransitionState.isInSwipePipToHomeTransition()) {
+             // Update the size spec in case aspect ratio is invariant, but display has changed
+             // since the last PiP session, or this is the first PiP session altogether.
+-- 
+2.43.0
+

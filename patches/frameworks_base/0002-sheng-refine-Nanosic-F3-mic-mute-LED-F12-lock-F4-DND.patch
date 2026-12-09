@@ -1,0 +1,217 @@
+From 40ea8dda21ae087b018e5371f8f3099f654fd20e Mon Sep 17 00:00:00 2001
+From: Xiaomi Pad 6S Pro Linux Workstation
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 20:31:34 +0800
+Subject: [PATCH 2/6] sheng: refine Nanosic F3 mic-mute LED, F12 lock, F4 DND,
+ and F5 AI shortcuts
+
+---
+ .../server/input/KeyboardLedController.java   |   4 +-
+ .../server/policy/PhoneWindowManager.java     | 131 ++++++++++++------
+ 2 files changed, 90 insertions(+), 45 deletions(-)
+
+diff --git a/services/core/java/com/android/server/input/KeyboardLedController.java b/services/core/java/com/android/server/input/KeyboardLedController.java
+index ff76636..268970b 100644
+--- a/services/core/java/com/android/server/input/KeyboardLedController.java
++++ b/services/core/java/com/android/server/input/KeyboardLedController.java
+@@ -109,6 +109,8 @@ public final class KeyboardLedController implements InputManager.InputDeviceList
+         // microphone and the microphone sensor privacy hardware and sensor toggles
+         boolean isMicrophoneMute = mAudioManager.isMicrophoneMute()
+                 || mSensorPrivacyManager.areAnySensorPrivacyTogglesEnabled(Sensors.MICROPHONE);
++        com.android.server.policy.PhoneWindowManager.writeNanosicTipsLightPacket(
++                (byte) (isMicrophoneMute ? 0xF7 : 0xF3));
+         int color = isMicrophoneMute ? Color.WHITE : Color.TRANSPARENT;
+         for (int i = 0; i < mKeyboardsWithMicMuteLed.size(); i++) {
+             InputDevice device = mKeyboardsWithMicMuteLed.valueAt(i);
+@@ -125,8 +127,6 @@ public final class KeyboardLedController implements InputManager.InputDeviceList
+     private void updateVolumeMuteLedState() {
+         boolean isMuted = mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+                 || mAudioManager.isStreamMute(AudioManager.USE_DEFAULT_STREAM_TYPE);
+-        com.android.server.policy.PhoneWindowManager.writeNanosicTipsLightPacket(
+-                (byte) (isMuted ? 0xF7 : 0xF3));
+         int color = isMuted ? Color.WHITE : Color.TRANSPARENT;
+         for (int i = 0; i < mKeyboardsWithVolumeMuteLed.size(); i++) {
+             InputDevice device = mKeyboardsWithVolumeMuteLed.valueAt(i);
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index 6bfca5c..3bb667f 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -7728,11 +7728,16 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     }
+ 
+     private boolean mXiaomiCapsLockOn = false;
+-    private boolean mXiaomiMuteOn = false;
++    private static volatile boolean sXiaomiMicMuteOn = false;
+     private long mLastXiaomiKeyTimeMs = 0L;
+ 
+     /** Writes a 66-byte Nanosic I2C tips-light command (0x2E) to /dev/nanodev0 if present. */
+     public static void writeNanosicTipsLightPacket(byte valByte) {
++        if (valByte == (byte) 0xF7) {
++            sXiaomiMicMuteOn = true;
++        } else if (valByte == (byte) 0xF3) {
++            sXiaomiMicMuteOn = false;
++        }
+         File dev = new File("/dev/nanodev0");
+         if (!dev.exists()) {
+             return;
+@@ -7779,7 +7784,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     scheduleNanosicTipsLight((byte) (capsNow ? 0xFD : 0xFC));
+                 }
+                 if (wokeFromIdle) {
+-                    scheduleNanosicTipsLight((byte) (mXiaomiMuteOn ? 0xF7 : 0xF3));
++                    scheduleNanosicTipsLight((byte) (sXiaomiMicMuteOn ? 0xF7 : 0xF3));
+                 }
+             }
+         }
+@@ -7795,7 +7800,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             return false;
+         }
+ 
+-        // Xiaomi Pad 6S Pro keyboard F3 Mute key sends scanCode 190 -> KEYCODE_F20 (333)
++        // Xiaomi Pad 6S Pro keyboard F3 Mic Mute key sends scanCode 190 -> KEYCODE_F20 (333)
+         if (scanCode == 190 || keyCode == KeyEvent.KEYCODE_F20
+                 || ((isXiaomiDevice || event.getDeviceId() <= 0)
+                         && (keyCode == KeyEvent.KEYCODE_F3 || keyCode == KeyEvent.KEYCODE_MUTE))) {
+@@ -7803,59 +7808,99 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 mHandler.post(() -> {
+                     AudioManager am = mContext.getSystemService(AudioManager.class);
+                     if (am != null) {
+-                        boolean wasMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+-                        boolean nowMuted = !wasMuted;
+-                        am.adjustStreamVolume(
+-                                AudioManager.STREAM_MUSIC,
+-                                nowMuted ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE,
+-                                AudioManager.FLAG_SHOW_UI);
+-                        am.setMicrophoneMute(nowMuted);
+-                        mXiaomiMuteOn = nowMuted;
+-                        writeNanosicTipsLightPacket((byte) (nowMuted ? 0xF7 : 0xF3));
+-                        mHandler.postDelayed(
+-                                () -> writeNanosicTipsLightPacket((byte) (nowMuted ? 0xF7 : 0xF3)),
+-                                90);
++                        boolean nowMicMuted = !am.isMicrophoneMute();
++                        am.setMicrophoneMute(nowMicMuted);
++                        sXiaomiMicMuteOn = nowMicMuted;
++                        scheduleNanosicTipsLight((byte) (nowMicMuted ? 0xF7 : 0xF3));
+                     }
+                 });
+             }
+             return true;
+         }
+ 
+-        if (isXiaomiDevice) {
+-            if (scanCode == 191 || keyCode == KeyEvent.KEYCODE_F21) {
+-                if (!down) {
+-                    mPowerManager.goToSleep(event.getEventTime(),
+-                            PowerManager.GO_TO_SLEEP_REASON_POWER_BUTTON, 0);
+-                }
+-                return true;
++        // Xiaomi Pad 6S Pro keyboard F12 Lock Screen key sends scanCode 191 -> KEYCODE_F21 (334)
++        if (scanCode == 191 || keyCode == KeyEvent.KEYCODE_F21
++                || ((isXiaomiDevice || event.getDeviceId() <= 0)
++                        && keyCode == KeyEvent.KEYCODE_F12)) {
++            if (down && event.getRepeatCount() == 0) {
++                lockNow(null);
++                mPowerManager.goToSleep(SystemClock.uptimeMillis(),
++                        PowerManager.GO_TO_SLEEP_REASON_POWER_BUTTON, 0);
+             }
+-            if (scanCode == 193 || keyCode == KeyEvent.KEYCODE_F23) {
+-                if (down && event.getRepeatCount() == 0) {
+-                    mHandler.post(() -> {
+-                        NotificationManager nm =
+-                                mContext.getSystemService(NotificationManager.class);
+-                        if (nm != null) {
+-                            int cur = nm.getZenMode();
+-                            nm.setZenMode(
+-                                    cur == Settings.Global.ZEN_MODE_OFF
+-                                            ? Settings.Global.ZEN_MODE_IMPORTANT_INTERRUPTIONS
+-                                            : Settings.Global.ZEN_MODE_OFF,
+-                                    null, TAG);
+-                        }
+-                    });
+-                }
+-                return true;
++            return true;
++        }
++
++        // Xiaomi Pad 6S Pro keyboard F4 DND key sends scanCode 193 -> KEYCODE_F23 (336)
++        if (scanCode == 193 || keyCode == KeyEvent.KEYCODE_F23
++                || ((isXiaomiDevice || event.getDeviceId() <= 0)
++                        && keyCode == KeyEvent.KEYCODE_F4)) {
++            if (down && event.getRepeatCount() == 0) {
++                mHandler.post(() -> {
++                    NotificationManager nm =
++                            mContext.getSystemService(NotificationManager.class);
++                    if (nm != null) {
++                        int cur = nm.getZenMode();
++                        nm.setZenMode(
++                                cur == Settings.Global.ZEN_MODE_OFF
++                                        ? Settings.Global.ZEN_MODE_IMPORTANT_INTERRUPTIONS
++                                        : Settings.Global.ZEN_MODE_OFF,
++                                null, TAG);
++                    }
++                });
+             }
+-            if (scanCode == 194 || keyCode == KeyEvent.KEYCODE_F24) {
+-                if (down && event.getRepeatCount() == 0) {
+-                    mHandler.post(() -> launchTargetSearchActivity(displayId));
+-                }
+-                return true;
++            return true;
++        }
++
++        // Xiaomi Pad 6S Pro keyboard F5 AI Assistant key sends scanCode 194 -> KEYCODE_F24 (337)
++        if (scanCode == 194 || keyCode == KeyEvent.KEYCODE_F24
++                || ((isXiaomiDevice || event.getDeviceId() <= 0)
++                        && keyCode == KeyEvent.KEYCODE_F5)) {
++            if (down && event.getRepeatCount() == 0) {
++                mHandler.post(() -> launchAiAssistant(event, displayId));
+             }
++            return true;
+         }
++
+         return false;
+     }
+ 
++    private void launchAiAssistant(KeyEvent event, int displayId) {
++        boolean launched = false;
++        if (mAssistUtils != null && mAssistUtils.getAssistComponentForUser(mCurrentUserId) != null) {
++            launchAssistAction(null, event.getDeviceId(), displayId, event.getEventTime(),
++                    AssistUtils.INVOCATION_TYPE_HOME_BUTTON_LONG_PRESS);
++            launched = true;
++        } else {
++            Intent voiceAssistIntent = new Intent(Intent.ACTION_VOICE_ASSIST);
++            voiceAssistIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
++                    | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
++            if (mPackageManager != null && mPackageManager.resolveActivityAsUser(
++                    voiceAssistIntent, PackageManager.MATCH_DEFAULT_ONLY, mCurrentUserId) != null) {
++                try {
++                    startActivityAsUser(voiceAssistIntent, UserHandle.CURRENT_OR_SELF, displayId);
++                    launched = true;
++                } catch (ActivityNotFoundException ignore) {}
++            }
++            if (!launched) {
++                Intent assistIntent = new Intent(Intent.ACTION_ASSIST);
++                assistIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
++                        | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
++                if (mPackageManager != null && mPackageManager.resolveActivityAsUser(
++                        assistIntent, PackageManager.MATCH_DEFAULT_ONLY, mCurrentUserId) != null) {
++                    try {
++                        startActivityAsUser(assistIntent, UserHandle.CURRENT_OR_SELF, displayId);
++                        launched = true;
++                    } catch (ActivityNotFoundException ignore) {}
++                }
++            }
++        }
++        if (!launched) {
++            launchAssistAction(null, event.getDeviceId(), displayId, event.getEventTime(),
++                    AssistUtils.INVOCATION_TYPE_HOME_BUTTON_LONG_PRESS);
++            launchTargetSearchActivity(displayId);
++        }
++    }
++
+     private void launchTargetSearchActivity(int displayId) {
+         if (mSearchKeyTargetActivity != null) {
+             Intent intent = new Intent();
+-- 
+2.43.0
+

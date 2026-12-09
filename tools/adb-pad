@@ -1,2 +1,7 @@
 #!/bin/sh
-exec env ANDROID_ADB_SERVER_PORT=5037 adb -s <DEVICE_SERIAL> "$@"
+# Wrapper around adb for Xiaomi Pad 6S Pro (sheng).
+# Set ADB_SERIAL to target a specific device when multiple devices are connected.
+if [ -n "${ADB_SERIAL:-}" ]; then
+    exec adb -s "${ADB_SERIAL}" "$@"
+fi
+exec adb "$@"

@@ -20,8 +20,11 @@ LineageOS 23.2 (Android 16) device tree for Xiaomi Pad 6S Pro 12.4 (`sheng`, Qua
 | Battery | 10000 mAh |
 | Cameras | Rear 50 MP + 2 MP depth; Front 32 MP |
 
-## Documentation & Workspace
+## Documentation
 
-Full Pad architecture, build/flash workflow, Play Integrity / Magisk guide, and branch map live in the standalone Pad workspace:
-- `${WORKSPACE_ROOT}/docs/` (`architecture.md`, `build-and-flash.md`, `integrity-and-root.md`, `branch-map.md`)
-- `${WORKSPACE_ROOT}/AGENTS.md` and `${WORKSPACE_ROOT}/PROJECT_STATUS.md`
+Full architecture, build/flash workflow, upstream patch matrix, Play Integrity / Magisk guide, and verified status live in the repository root `docs/` directory:
+- `docs/architecture.md`
+- `docs/build-and-flash.md`
+- `docs/branch-map.md`
+- `docs/integrity-and-root.md`
+- `docs/PROJECT_STATUS.md`

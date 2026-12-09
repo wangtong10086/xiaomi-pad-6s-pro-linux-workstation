@@ -146,6 +146,24 @@ class DisplayActivity : BaseActivity() {
         updateDisplayRefreshRateLock()
     }
     private val retryFullscreenRunnable = Runnable { ensureWindowFullscreenMode() }
+    private val deferredFocusLossForegroundRunnable = Runnable {
+        if (isDestroyed || windowHasFocus) {
+            return@Runnable
+        }
+        if (isInPictureInPictureMode || switchingToAndroid || isStoppingLinux || isFinishing) {
+            notifyLinuxForeground(false, force = true, explicitLeave = true)
+            return@Runnable
+        }
+        // In external_only (internal Display 0 OFF while DisplayActivity remains resumed on the
+        // active external display), WindowManager can transiently move Display 0 to top on
+        // background key/transition events. Never drop Linux foreground while DisplayActivity
+        // stays visibly resumed on the active external display.
+        if (isResumedOnActiveExternalDisplay() && isInternalDisplayOff()) {
+            notifyLinuxForeground(true, force = true)
+            return@Runnable
+        }
+        notifyLinuxForeground(false, explicitLeave = false)
+    }
 
     private var displayManager: DisplayManager? = null
     private val displayListener =
@@ -156,13 +174,23 @@ class DisplayActivity : BaseActivity() {
 
             override fun onDisplayChanged(displayId: Int) {
                 if (isDestroyed) return
-                val currentDisplayId = display?.displayId ?: Display.DEFAULT_DISPLAY
+                val currentDisplayId = currentActiveDisplayId()
+                val onExternal = currentDisplayId != Display.DEFAULT_DISPLAY
                 if (displayId == currentDisplayId) {
                     applySystemBarVisibility()
                     localHwcClient?.refreshDisplayConfig()
-                    if (isActivityResumed && windowHasFocus && !switchingToAndroid && !isInPictureInPictureMode && !isStoppingLinux) {
-                        notifyLinuxForeground(true)
-                    }
+                }
+                if (
+                    (displayId == currentDisplayId ||
+                        (onExternal && displayId == Display.DEFAULT_DISPLAY)) &&
+                        isActivityResumed &&
+                        !switchingToAndroid &&
+                        !isInPictureInPictureMode &&
+                        !isStoppingLinux &&
+                        (windowHasFocus || isResumedOnActiveExternalDisplay())
+                ) {
+                    cancelDeferredFocusLossForeground()
+                    notifyLinuxForeground(true, force = onExternal)
                 }
             }
         }
@@ -242,7 +270,8 @@ class DisplayActivity : BaseActivity() {
         applyPointerSuppression()
         updateDisplayRefreshRateLock()
         if (!switchingToAndroid && !isStoppingLinux) {
-            notifyLinuxForeground(true)
+            cancelDeferredFocusLossForeground()
+            notifyLinuxForeground(true, force = currentActiveDisplayId() != Display.DEFAULT_DISPLAY)
         }
     }
 
@@ -263,7 +292,8 @@ class DisplayActivity : BaseActivity() {
         localHwcClient?.refreshDisplayConfig()
         updateDisplayRefreshRateLock()
         if (!switchingToAndroid && !isInPictureInPictureMode && !isStoppingLinux) {
-            notifyLinuxForeground(true)
+            cancelDeferredFocusLossForeground()
+            notifyLinuxForeground(true, force = currentActiveDisplayId() != Display.DEFAULT_DISPLAY)
         }
     }
 
@@ -272,6 +302,7 @@ class DisplayActivity : BaseActivity() {
         isActivityResumed = true
         updateSoftInputPolicy()
         if (!switchingToAndroid) {
+            cancelDeferredFocusLossForeground()
             if (debianVm != null || java.io.File(filesDir, "ipc/display.sock").exists()) {
                 startDisplayClient()
             }
@@ -284,7 +315,7 @@ class DisplayActivity : BaseActivity() {
             mainView.requestFocus()
             applyPointerSuppression()
             localHwcClient?.refreshDisplayConfig()
-            notifyLinuxForeground(true)
+            notifyLinuxForeground(true, force = true)
         }
         updateDisplayRefreshRateLock()
     }
@@ -293,12 +324,16 @@ class DisplayActivity : BaseActivity() {
         super.onTopResumedActivityChanged(isTopResumedActivity)
         isTopResumed = isTopResumedActivity
         if (isTopResumedActivity && !switchingToAndroid && !isInPictureInPictureMode) {
+            cancelDeferredFocusLossForeground()
             if (isFullscreenMode) {
                 ensureWindowFullscreenMode()
                 applySystemBarVisibility()
             }
             syncWindowTitle()
             applyPointerSuppression()
+            if (isActivityResumed && !isStoppingLinux) {
+                notifyLinuxForeground(true, force = currentActiveDisplayId() != Display.DEFAULT_DISPLAY)
+            }
         }
     }
 
@@ -314,8 +349,15 @@ class DisplayActivity : BaseActivity() {
         localHwcClient?.refreshDisplayConfig()
         syncWindowTitle()
         applyPointerSuppression()
-        if (isActivityResumed && windowHasFocus && !switchingToAndroid && !isInPictureInPictureMode && !isStoppingLinux) {
-            notifyLinuxForeground(true)
+        if (
+            isActivityResumed &&
+                !switchingToAndroid &&
+                !isInPictureInPictureMode &&
+                !isStoppingLinux &&
+                (windowHasFocus || isResumedOnActiveExternalDisplay())
+        ) {
+            cancelDeferredFocusLossForeground()
+            notifyLinuxForeground(true, force = currentActiveDisplayId() != Display.DEFAULT_DISPLAY)
         }
     }
 
@@ -335,8 +377,15 @@ class DisplayActivity : BaseActivity() {
         localHwcClient?.refreshDisplayConfig()
         syncWindowTitle()
         applyPointerSuppression()
-        if (isActivityResumed && windowHasFocus && !switchingToAndroid && !isInPictureInPictureMode && !isStoppingLinux) {
-            notifyLinuxForeground(true)
+        if (
+            isActivityResumed &&
+                !switchingToAndroid &&
+                !isInPictureInPictureMode &&
+                !isStoppingLinux &&
+                (windowHasFocus || isResumedOnActiveExternalDisplay())
+        ) {
+            cancelDeferredFocusLossForeground()
+            notifyLinuxForeground(true, force = currentActiveDisplayId() != Display.DEFAULT_DISPLAY)
         }
     }
 
@@ -357,8 +406,9 @@ class DisplayActivity : BaseActivity() {
         fullscreenRequestPending = false
         fullscreenRetryCount = 0
         mainHandler.removeCallbacks(retryFullscreenRunnable)
+        cancelDeferredFocusLossForeground()
         updateDisplayRefreshRateLock()
-        notifyLinuxForeground(false)
+        notifyLinuxForeground(false, force = true, explicitLeave = true)
         stopIpcObserver()
         releaseAllLinuxKeys()
         stopDisplayClient()
@@ -370,13 +420,14 @@ class DisplayActivity : BaseActivity() {
         mainHandler.removeCallbacks(clearSuppressPipRunnable)
         mainHandler.removeCallbacks(clearSwitchingToAndroidRunnable)
         mainHandler.removeCallbacks(retryFullscreenRunnable)
+        cancelDeferredFocusLossForeground()
         displayManager?.unregisterDisplayListener(displayListener)
         displayManager = null
         stopIpcObserver()
         try {
             unregisterReceiver(linuxStoppedReceiver)
         } catch (_: IllegalArgumentException) {}
-        notifyLinuxForeground(false)
+        notifyLinuxForeground(false, force = true, explicitLeave = true)
         rpcExecutor.shutdown()
         clipboardManager?.removePrimaryClipChangedListener(primaryClipListener)
         window.decorView.removeOnAttachStateChangeListener(decorAttachListener)
@@ -539,6 +590,7 @@ class DisplayActivity : BaseActivity() {
                             applyPointerSuppression()
                             syncAndroidClipboardToLinux()
                             if (isActivityResumed && !switchingToAndroid && !isStoppingLinux) {
+                                cancelDeferredFocusLossForeground()
                                 notifyLinuxForeground(true, force = true)
                             }
                         }
@@ -674,7 +726,36 @@ class DisplayActivity : BaseActivity() {
     private fun currentActiveDisplayId(): Int =
         display?.displayId ?: window?.decorView?.display?.displayId ?: Display.DEFAULT_DISPLAY
 
-    private fun notifyLinuxForeground(foreground: Boolean, force: Boolean = false) {
+    private fun isResumedOnActiveExternalDisplay(): Boolean {
+        if (!isActivityResumed || isInPictureInPictureMode || switchingToAndroid || isStoppingLinux || isDestroyed) {
+            return false
+        }
+        val activeDisp = display ?: window?.decorView?.display ?: return false
+        if (activeDisp.displayId == Display.DEFAULT_DISPLAY) {
+            return false
+        }
+        return activeDisp.state != Display.STATE_OFF
+    }
+
+    private fun isInternalDisplayOff(): Boolean {
+        val defaultDisp = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return false
+        return defaultDisp.state == Display.STATE_OFF
+    }
+
+    private fun cancelDeferredFocusLossForeground() {
+        mainHandler.removeCallbacks(deferredFocusLossForegroundRunnable)
+    }
+
+    private fun scheduleDeferredFocusLossForeground() {
+        mainHandler.removeCallbacks(deferredFocusLossForegroundRunnable)
+        mainHandler.postDelayed(deferredFocusLossForegroundRunnable, FOCUS_LOSS_FG_DEBOUNCE_MS)
+    }
+
+    private fun notifyLinuxForeground(
+        foreground: Boolean,
+        force: Boolean = false,
+        explicitLeave: Boolean = false,
+    ) {
         if (debianVm != null || rpcExecutor.isShutdown) return
         val activeDisplayId = if (foreground) currentActiveDisplayId() else -1
         if (
@@ -703,6 +784,7 @@ class DisplayActivity : BaseActivity() {
                         JSONObject()
                             .put("foreground", foreground)
                             .put("displayId", activeDisplayId)
+                            .put("explicitLeave", explicitLeave)
                     val req =
                         JSONObject()
                             .put("id", 1)
@@ -799,7 +881,8 @@ class DisplayActivity : BaseActivity() {
         mainView.requestFocus()
         applyPointerSuppression()
         updateDisplayRefreshRateLock()
-        notifyLinuxForeground(true)
+        cancelDeferredFocusLossForeground()
+        notifyLinuxForeground(true, force = true)
     }
 
     private fun switchToAndroid() {
@@ -807,7 +890,8 @@ class DisplayActivity : BaseActivity() {
         mainHandler.removeCallbacks(clearSwitchingToAndroidRunnable)
         mainHandler.postDelayed(clearSwitchingToAndroidRunnable, 1500L)
         updateDisplayRefreshRateLock()
-        notifyLinuxForeground(false)
+        cancelDeferredFocusLossForeground()
+        notifyLinuxForeground(false, force = true, explicitLeave = true)
         isShortcutLocked = false
         mainView.shortcutLockActive = false
         releaseAllLinuxKeys()
@@ -1099,7 +1183,8 @@ class DisplayActivity : BaseActivity() {
         localDisplayClient?.setInPictureInPicture(isInPictureInPictureMode)
         if (isInPictureInPictureMode) {
             releaseAllLinuxKeys()
-            notifyLinuxForeground(false)
+            cancelDeferredFocusLossForeground()
+            notifyLinuxForeground(false, force = true, explicitLeave = true)
             setToolbarVisible(false)
             hideLockStatusBanner()
             mainView.shortcutLockActive = false
@@ -1118,7 +1203,8 @@ class DisplayActivity : BaseActivity() {
             syncWindowTitle()
             applyPointerSuppression()
             if (isActivityResumed && !switchingToAndroid && !isStoppingLinux) {
-                notifyLinuxForeground(true)
+                cancelDeferredFocusLossForeground()
+                notifyLinuxForeground(true, force = true)
             }
         }
     }
@@ -1622,11 +1708,17 @@ class DisplayActivity : BaseActivity() {
         updateDisplayRefreshRateLock()
         if (!hasFocus) {
             releaseAllLinuxKeys()
-            notifyLinuxForeground(false)
             syncWindowTitle()
             applyPointerSuppression()
+            if (isInPictureInPictureMode || switchingToAndroid || isStoppingLinux || isFinishing) {
+                cancelDeferredFocusLossForeground()
+                notifyLinuxForeground(false, force = true, explicitLeave = true)
+            } else {
+                scheduleDeferredFocusLossForeground()
+            }
             return
         }
+        cancelDeferredFocusLossForeground()
         updateSoftInputPolicy()
         if (isFullscreenMode && !isInPictureInPictureMode) {
             makeFullscreen()
@@ -1637,7 +1729,7 @@ class DisplayActivity : BaseActivity() {
         applyPointerSuppression()
         localHwcClient?.refreshDisplayConfig()
         if (!isInPictureInPictureMode && !switchingToAndroid && !isStoppingLinux) {
-            notifyLinuxForeground(true)
+            notifyLinuxForeground(true, force = currentActiveDisplayId() != Display.DEFAULT_DISPLAY)
             syncAndroidClipboardToLinux()
         }
     }
@@ -1694,6 +1786,7 @@ class DisplayActivity : BaseActivity() {
         private const val LINUX_KEY_LOCK_SUFFIX = " #LINUX_KEY_LOCK"
         private const val LOCK_BANNER_TIMEOUT_MS = 1800L
         private const val CLIPBOARD_SUPPRESS_MS = 1500L
+        private const val FOCUS_LOSS_FG_DEBOUNCE_MS = 600L
         private const val MAX_FULLSCREEN_RETRIES = 3
 
         /**

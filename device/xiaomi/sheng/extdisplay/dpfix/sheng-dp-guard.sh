@@ -42,6 +42,10 @@ BATTSECRET_PAUSED_FLAG="$STATE_DIR/batterysecret_paused"
 USB2_UNBOUND_FLAG="$STATE_DIR/usb2_hub_unbound"
 
 DP_STATUS_SYSFS="${DP_SYS_DRM_STATUS:-/sys/class/drm/card0-DP-1/status}"
+DP_ENABLED_SYSFS="${DP_SYS_DRM_ENABLED:-/sys/class/drm/card0-DP-1/enabled}"
+DP_DPMS_SYSFS="${DP_SYS_DRM_DPMS:-/sys/class/drm/card0-DP-1/dpms}"
+EXT_CFG_FILE="${DP_EXT_CFG_FILE:-$STATE_DIR/config}"
+EXT_STATE_FILE="${DP_EXT_STATE_FILE:-/data/user/0/com.xiaomi.sheng.extdisplay/files/state}"
 TYPEC_PARTNER_DIR="${DP_SYS_TYPEC_PARTNER:-/sys/class/typec/port0/port0-partner}"
 HAS_DP_SYSFS="${DP_SYS_HAS_DP:-/sys/class/qcom-battery/has_dp}"
 USB_DEV_DIR="${DP_SYS_USB_DEV_DIR:-/sys/bus/usb/devices}"
@@ -149,11 +153,156 @@ log_i() {
 }
 
 DP_ST="disconnected"
+DP_EN_ST="disabled"
+DP_DPMS_ST="Off"
+DP_EXT_MODE=""
+EXT_STATE_TS=""
+EXT_STATE_MODE=""
+EXT_STATE_ENABLED=""
+EXT_STATE_POWER=""
+# Cached SurfaceFlinger external display powerMode ("", "On", "Off", ...).
+# Authoritative on SM8550 QTI SDM whenever non-empty (overrides stale MODE=disabled).
+DP_SF_POWER_MODE=""
+# Tracks last applied MCFR lock state: "" (uninitialized), "1" (mcfr=0 locked), "0" (restored prev).
+MCFR_LOCKED_STATE=""
+PREV_EXT_MODE_FOR_MCFR=""
+PREV_SYSFS_LIT_FOR_MCFR=""
+LAST_EXT_CFG_MODE=""
+LAST_EXT_STATE_TS=""
+MCFR_PENDING_SETTLE=0
+MCFR_JUST_ENABLED=0
+
 read_dp_status() {
     DP_ST="disconnected"
     if [ -r "$DP_STATUS_SYSFS" ]; then
-        read -r DP_ST < "$DP_STATUS_SYSFS" 2>/dev/null || DP_ST="disconnected"
+        local _st=""
+        read -r _st < "$DP_STATUS_SYSFS" 2>/dev/null || true
+        [ -n "$_st" ] && DP_ST="$_st"
     fi
+}
+
+# Zero-fork read of ShengExtDisplay state file (ts, mode, enabled, state).
+read_ext_state_info() {
+    EXT_STATE_TS=""
+    EXT_STATE_MODE=""
+    EXT_STATE_ENABLED=""
+    EXT_STATE_POWER=""
+    if [ -r "$EXT_STATE_FILE" ]; then
+        local _k="" _v=""
+        while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+            case "$_k" in
+                ts) EXT_STATE_TS="$_v" ;;
+                mode) EXT_STATE_MODE="$_v" ;;
+                enabled) EXT_STATE_ENABLED="$_v" ;;
+                state) EXT_STATE_POWER="$_v" ;;
+            esac
+        done < "$EXT_STATE_FILE" 2>/dev/null || true
+    fi
+}
+
+# Zero-fork read of kernel DRM connector power state (status/enabled/dpms) + ShengExtDisplay config/state.
+# Clears stale DP_SF_POWER_MODE when sysfs or MODE transitions back toward actively lit.
+read_dp_power_state() {
+    read_dp_status
+    DP_EN_ST="disabled"
+    DP_DPMS_ST="Off"
+    local _sysfs_lit=0
+    if [ "$DP_ST" = "connected" ]; then
+        if [ -r "$DP_ENABLED_SYSFS" ]; then
+            DP_EN_ST=""
+            read -r DP_EN_ST < "$DP_ENABLED_SYSFS" 2>/dev/null || true
+        else
+            DP_EN_ST="enabled"
+        fi
+        if [ -r "$DP_DPMS_SYSFS" ]; then
+            DP_DPMS_ST=""
+            read -r DP_DPMS_ST < "$DP_DPMS_SYSFS" 2>/dev/null || true
+        else
+            DP_DPMS_ST="On"
+        fi
+        if [ "$DP_EN_ST" = "enabled" ] && [ "$DP_DPMS_ST" = "On" ]; then
+            _sysfs_lit=1
+        fi
+    fi
+
+    DP_EXT_MODE=""
+    if [ -r "$EXT_CFG_FILE" ]; then
+        local _k="" _v=""
+        while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+            if [ "$_k" = "MODE" ]; then
+                DP_EXT_MODE="$_v"
+                break
+            fi
+        done < "$EXT_CFG_FILE" 2>/dev/null || true
+    fi
+
+    read_ext_state_info
+
+    if [ "$PREV_SYSFS_LIT_FOR_MCFR" = "0" ] && [ "$_sysfs_lit" = "1" ]; then
+        DP_SF_POWER_MODE=""
+    fi
+    if [ "$PREV_EXT_MODE_FOR_MCFR" = "disabled" ] && [ "$DP_EXT_MODE" != "disabled" ]; then
+        DP_SF_POWER_MODE=""
+    fi
+    PREV_SYSFS_LIT_FOR_MCFR="$_sysfs_lit"
+    PREV_EXT_MODE_FOR_MCFR="$DP_EXT_MODE"
+}
+
+# Zero-fork check: returns 0 ONLY while external DP is actively lit.
+# Precedence:
+#   1. Kernel DRM sysfs (status==connected, enabled==enabled, dpms==On)
+#   2. Live SurfaceFlinger external powerMode whenever known (On ALWAYS takes precedence
+#      over stale MODE=disabled, e.g. if Android ShellDesktopMode re-enables Display 19!)
+#   3. Fallback when DP_SF_POWER_MODE is empty: ShengExtDisplay config/state (MODE=disabled
+#      is treated as inactive unless state file explicitly reports enabled=1 or state=ON).
+is_dp_actively_lit() {
+    read_dp_power_state
+    [ "$DP_ST" = "connected" ] || return 1
+    [ "$DP_EN_ST" = "enabled" ] || return 1
+    [ "$DP_DPMS_ST" = "On" ] || return 1
+    if [ -n "$DP_SF_POWER_MODE" ]; then
+        [ "$DP_SF_POWER_MODE" = "On" ] && return 0
+        return 1
+    fi
+    if [ "$DP_EXT_MODE" = "disabled" ]; then
+        if [ "$EXT_STATE_MODE" = "disabled" ] && { [ "$EXT_STATE_ENABLED" = "1" ] || [ "$EXT_STATE_POWER" = "ON" ]; }; then
+            return 0
+        fi
+        return 1
+    fi
+    return 0
+}
+
+# Query SurfaceFlinger external display powerMode on SM8550 (where QTI SDM keeps card0-DP-1
+# enabled=enabled & dpms=On even when Display 19 is powerMode=Off via disable-display/power-off).
+# Invoked on connect, steady-state ticks, and config/state changes whenever sysfs is lit.
+refresh_dp_sf_power_state() {
+    DP_SF_POWER_MODE=""
+    if [ -n "${DP_MOCK_SF_POWER_MODE:-}" ]; then
+        DP_SF_POWER_MODE="$DP_MOCK_SF_POWER_MODE"
+        return 0
+    fi
+    if [ "${SHENG_DP_GUARD_SOURCE_ONLY:-0}" = "1" ]; then
+        return 0
+    fi
+    local sf_mode=""
+    sf_mode=$(dumpsys SurfaceFlinger --displays 2>/dev/null | awk '
+        /^Display [0-9]+/ { in_ext=0; next }
+        /connectionType=External/ { in_ext=1; saw_ext=1; next }
+        in_ext && /powerMode=/ {
+            m=$0
+            sub(/.*powerMode=/, "", m)
+            sub(/[[:space:]].*/, "", m)
+            if (m == "On") { any_on=1 }
+            else if (last_off == "") { last_off=m }
+            in_ext=0
+        }
+        END {
+            if (any_on) print "On"
+            else if (saw_ext && last_off != "") print last_off
+        }
+    ')
+    DP_SF_POWER_MODE="$sf_mode"
 }
 
 is_typec_plugged() {
@@ -506,11 +655,13 @@ lock_external_refresh_rate() {
     fi
     if [ "$cur" != "0" ]; then
         cmd display set-match-content-frame-rate-pref 0 >/dev/null 2>&1 || true
-        log_i "Locked match-content-frame-rate-pref=0 (prev=${cur:-1}) while DP connected"
+        log_i "Locked match-content-frame-rate-pref=0 (prev=${cur:-1}) while external DP actively lit"
     fi
+    MCFR_LOCKED_STATE="1"
 }
 
 restore_internal_refresh_rate() {
+    local reason="${1:-external DP off or disconnected}"
     local prev="1"
     if [ -r "$PREV_MCFR_FILE" ]; then
         read -r prev < "$PREV_MCFR_FILE" 2>/dev/null || true
@@ -523,8 +674,90 @@ restore_internal_refresh_rate() {
     cur=$(cmd display get-match-content-frame-rate-pref 2>/dev/null | sed -n 's/.*type: *\([0-9][0-9]*\).*/\1/p')
     if [ "$cur" != "$prev" ]; then
         cmd display set-match-content-frame-rate-pref "$prev" >/dev/null 2>&1 || true
-        log_i "Restored match-content-frame-rate-pref=$prev on DP disconnect"
+        log_i "Restored match-content-frame-rate-pref=$prev ($reason)"
     fi
+    MCFR_LOCKED_STATE="0"
+}
+
+# Reconcile match-content-frame-rate-pref against actual external DP lit state.
+# Zero forks when state has not changed since the last reconciliation (force=0).
+sync_mcfr_for_dp_power() {
+    local force="${1:-0}"
+    local want_locked=0
+    if is_dp_actively_lit; then
+        want_locked=1
+    fi
+    if [ "$force" -eq 0 ] && [ "$MCFR_LOCKED_STATE" = "$want_locked" ]; then
+        return 0
+    fi
+    if [ "$want_locked" -eq 1 ]; then
+        lock_external_refresh_rate
+    else
+        local reason="external DP inactive"
+        if [ "$DP_ST" != "connected" ]; then
+            reason="DP disconnected"
+        elif [ "$DP_EN_ST" != "enabled" ]; then
+            reason="DP enabled=${DP_EN_ST:-empty}"
+        elif [ "$DP_DPMS_ST" != "On" ]; then
+            reason="DP dpms=${DP_DPMS_ST:-empty}"
+        elif [ -n "$DP_SF_POWER_MODE" ] && [ "$DP_SF_POWER_MODE" != "On" ]; then
+            reason="SurfaceFlinger powerMode=${DP_SF_POWER_MODE}"
+        elif [ "$DP_EXT_MODE" = "disabled" ]; then
+            reason="extdisplay MODE=disabled"
+        fi
+        restore_internal_refresh_rate "$reason"
+    fi
+}
+
+# Reconcile DP power state & MCFR on wakeups, steady-state ticks, and right before sleeping
+# (eliminates lost-wakeup races when config/state changes while a steady-state tick is executing).
+# Performs ZERO forks when status/enabled/dpms/config/state are unchanged and force_sf=0.
+reconcile_dp_power_and_mcfr() {
+    local force_sf="${1:-0}"
+    local prev_mode="$LAST_EXT_CFG_MODE"
+    local prev_ts="$LAST_EXT_STATE_TS"
+
+    read_dp_power_state
+
+    local cfg_changed=0 state_changed=0
+    if [ "$DP_EXT_MODE" != "$prev_mode" ]; then
+        cfg_changed=1
+        LAST_EXT_CFG_MODE="$DP_EXT_MODE"
+    fi
+    if [ "$EXT_STATE_TS" != "$prev_ts" ]; then
+        state_changed=1
+        LAST_EXT_STATE_TS="$EXT_STATE_TS"
+    fi
+
+    # Transitioning from MODE=disabled -> active mode (extend/mirror/external_only):
+    # proactively lock mcfr=0 BEFORE SurfaceFlinger finishes enabling external DP so
+    # 2560x1440@120Hz never thrashes to 60Hz during bringup.
+    if [ "$cfg_changed" -eq 1 ] && [ "$prev_mode" = "disabled" ] && [ "$DP_EXT_MODE" != "disabled" ]; then
+        DP_SF_POWER_MODE=""
+        MCFR_PENDING_SETTLE=0
+        MCFR_JUST_ENABLED=1
+        sync_mcfr_for_dp_power
+        return 0
+    fi
+
+    if [ "$DP_ST" = "connected" ] && [ "$DP_EN_ST" = "enabled" ] && [ "$DP_DPMS_ST" = "On" ]; then
+        if [ "$force_sf" -eq 1 ] || [ "$cfg_changed" -eq 1 ] || [ "$state_changed" -eq 1 ]; then
+            refresh_dp_sf_power_state
+        fi
+        # When MODE just switched to disabled while SF is still On (daemon hasn't finished
+        # disable-display yet), arm a single bounded 1.5s settle re-check; clear once state
+        # updates or SF goes Off (never loops if ShellDesktopMode keeps Display 19 On!).
+        if [ "$cfg_changed" -eq 1 ] && [ "$DP_EXT_MODE" = "disabled" ] && [ "$DP_SF_POWER_MODE" = "On" ] && [ "$state_changed" -eq 0 ]; then
+            MCFR_PENDING_SETTLE=1
+        elif [ "$state_changed" -eq 1 ] || [ "$DP_SF_POWER_MODE" != "On" ]; then
+            MCFR_PENDING_SETTLE=0
+        fi
+    else
+        DP_SF_POWER_MODE=""
+        MCFR_PENDING_SETTLE=0
+    fi
+
+    sync_mcfr_for_dp_power
 }
 
 # ---------------------------------------------------------------------------
@@ -1782,7 +2015,7 @@ handle_dsc_trial_failure() {
     apply_resolved_dp_knobs "$EXPECTED_MAX_RATE_KHZ" "$EFF_MAX_PCLK_KHZ" 0 0
     if is_typec_plugged; then
         retrain_dp_with_lclk "$EXPECTED_MAX_RATE_KHZ" 0 0 "$EFF_MAX_PCLK_KHZ"
-        lock_external_refresh_rate
+        sync_mcfr_for_dp_power 1
     fi
     publish_dock_profile
 }
@@ -1825,7 +2058,7 @@ try_hbr_rx_reset_and_promote() {
     reset_bw=$(rate_khz_to_bw_code "$reset_lclk")
 
     retrain_dp_with_lclk "$reset_lclk" 0 0
-    lock_external_refresh_rate
+    sync_mcfr_for_dp_power 1
     enable_idle_usb3_autosuspend 500
     if read_dp_debug_snapshot && [ "$DP_BW_CODE" -eq "$reset_bw" ] && [ "$DP_LANE_CNT" -ge "$EXPECTED_LANES" ] && \
        verify_recovered_link 64; then
@@ -1838,7 +2071,7 @@ try_hbr_rx_reset_and_promote() {
             local promo_bw
             promo_bw=$(rate_khz_to_bw_code "$EXPECTED_MAX_RATE_KHZ")
             retrain_dp_with_lclk "$EXPECTED_MAX_RATE_KHZ" 0 0
-            lock_external_refresh_rate
+            sync_mcfr_for_dp_power 1
             enable_idle_usb3_autosuspend 500
             if read_dp_debug_snapshot && [ "$DP_BW_CODE" -eq "$promo_bw" ] && [ "$DP_LANE_CNT" -ge "$EXPECTED_LANES" ] && \
                verify_recovered_link 64; then
@@ -1852,7 +2085,7 @@ try_hbr_rx_reset_and_promote() {
             PLUG_STEPDOWN_LOCKED=1
             if [ "$EXPECTED_MAX_RATE_KHZ" -gt 540000 ]; then
                 retrain_dp_with_lclk 540000 0 0
-                lock_external_refresh_rate
+                sync_mcfr_for_dp_power 1
                 enable_idle_usb3_autosuspend 500
                 if read_dp_debug_snapshot && [ "$DP_BW_CODE" -eq 20 ] && [ "$DP_LANE_CNT" -ge "$EXPECTED_LANES" ] && \
                    verify_recovered_link 64; then
@@ -1865,7 +2098,7 @@ try_hbr_rx_reset_and_promote() {
 
             # Return to proven clean HBR 270000kHz
             retrain_dp_with_lclk "$reset_lclk" 0 0
-            lock_external_refresh_rate
+            sync_mcfr_for_dp_power 1
             enable_idle_usb3_autosuspend 500
             if read_dp_debug_snapshot && [ "$DP_BW_CODE" -eq "$reset_bw" ] && [ "$DP_LANE_CNT" -ge "$EXPECTED_LANES" ] && \
                verify_recovered_link 64; then
@@ -1935,7 +2168,7 @@ recover_black_dp_link() {
     if [ "$rc" -ne 0 ]; then
         PLUG_STEPDOWN_LOCKED=1
         retrain_dp_with_lclk 162000 0 0
-        lock_external_refresh_rate
+        sync_mcfr_for_dp_power 1
         if [ "$unbound_for_retry" -eq 1 ]; then
             rebind_usb2_hub_if_unbound "restore eth0 in U3 after RBR fallback"
             sleep "${DP_RETRAIN_SETTLE_STEP:-2}"
@@ -2060,7 +2293,9 @@ wait_dp_idle_or_event() {
     local timeout_ms="${1:-60000}"
     if resolve_event_wait_bin; then
         "$HOTKEY_WAIT_BIN" --wait-events "$timeout_ms" --uevent \
-            --watch-file "$DP_GUARD_CMD_FILE" >/dev/null 2>&1 && return 0
+            --watch-file "$DP_GUARD_CMD_FILE" \
+            --watch-file "$EXT_CFG_FILE" \
+            --watch-file "$EXT_STATE_FILE" >/dev/null 2>&1 && return 0
     fi
     if [ "$timeout_ms" -le 500 ]; then
         sleep 0.5
@@ -2103,7 +2338,7 @@ EOF
                         log_i "DSC_TRIAL: starting live DSC trial on ${DOCK_KEY} (window=${DSC_TRIAL_WINDOW_SEC}s)"
                     fi
                     retrain_dp_with_lclk "$EXPECTED_MAX_RATE_KHZ" 0 "$EFF_DSC" "$EFF_MAX_PCLK_KHZ"
-                    lock_external_refresh_rate
+                    sync_mcfr_for_dp_power 1
                     read_dp_debug_snapshot || true
                 fi
                 publish_dock_profile
@@ -2121,7 +2356,7 @@ EOF
                 req_pclk=$(compute_max_pclk_khz "$req_lclk" "$EXPECTED_LANES" "$EFF_DSC")
                 PLUG_STEPDOWN_LOCKED=0
                 retrain_dp_with_lclk "$req_lclk" 0 "$EFF_DSC" "$req_pclk"
-                lock_external_refresh_rate
+                sync_mcfr_for_dp_power 1
                 read_dp_debug_snapshot || true
                 if verify_recovered_link 64; then
                     rm -f "$DP_FAULT_FILE" 2>/dev/null || true
@@ -2192,9 +2427,12 @@ while true; do
     if [ "$DP_ST" = "connected" ]; then
         if [ "$PREV_ST" != "connected" ]; then
             PREV_ST="connected"
+            DP_SF_POWER_MODE=""
+            MCFR_PENDING_SETTLE=0
+            MCFR_JUST_ENABLED=0
             LAST_STEADY_SEC=$(read_uptime_sec)
             pause_batterysecret_for_dp 1
-            lock_external_refresh_rate
+            reconcile_dp_power_and_mcfr 1
             # Probe DPCD capabilities + USB dock identity & resolve layered quirks early
             enable_idle_usb3_autosuspend 500
             sleep 2
@@ -2220,43 +2458,46 @@ while true; do
                 probe_dock_identity
                 resolve_dock_quirks
                 apply_resolved_dp_knobs
+                reconcile_dp_power_and_mcfr 1
                 read_typec_power_diag
                 log_i "Connected [${DOCK_LABEL} key=${DOCK_KEY} oui=${DOCK_OUI} devid='${DOCK_DEVID}' branch=${DPCD_IS_BRANCH} dpcd=1.${DPCD_REV_HEX#1} max=${DPCD_MAX_RATE_KHZ}x${DPCD_MAX_LANES} crc0246=${DPCD_0246_HEX} rules='${Q_MATCHED_RULES}']: state=$DP_STATE rate=$DP_LINK_RATE res=$DP_RES bpp=$DP_BPP bw=$DP_BW_CODE lanes=$DP_LANE_CNT/$DP_NUM_LANES eff_dsc=$EFF_DSC eff_pclk=$EFF_MAX_PCLK_KHZ v=$DP_VLVL p=$DP_PLVL ($TYPEC_DIAG)"
 
-                # Promote DSC if policy changed (e.g. direct native DP monitor or explicit dsc=trial)
-                if [ "$EFF_DSC" -ne "$CUR_DSC_EN" ] && [ "$PLUG_RETRAIN_DONE" -eq 0 ] && [ "$PLUG_STEPDOWN_LOCKED" -eq 0 ]; then
-                    if [ "$EFF_DSC_TRIAL" -eq 1 ]; then
-                        DSC_TRIAL_ACTIVE=1
-                        DSC_TRIAL_START_SEC=$(read_uptime_sec)
-                        DSC_TRIAL_KEY="$DOCK_KEY"
-                        log_i "DSC_TRIAL: applying DSC=1 trial on ${DOCK_KEY} (window=${DSC_TRIAL_WINDOW_SEC}s)"
-                    else
-                        log_i "Policy DSC mismatch (cur=${CUR_DSC_EN} -> eff=${EFF_DSC}) -> running single clean retrain"
+                if is_dp_actively_lit; then
+                    # Promote DSC if policy changed (e.g. direct native DP monitor or explicit dsc=trial)
+                    if [ "$EFF_DSC" -ne "$CUR_DSC_EN" ] && [ "$PLUG_RETRAIN_DONE" -eq 0 ] && [ "$PLUG_STEPDOWN_LOCKED" -eq 0 ]; then
+                        if [ "$EFF_DSC_TRIAL" -eq 1 ]; then
+                            DSC_TRIAL_ACTIVE=1
+                            DSC_TRIAL_START_SEC=$(read_uptime_sec)
+                            DSC_TRIAL_KEY="$DOCK_KEY"
+                            log_i "DSC_TRIAL: applying DSC=1 trial on ${DOCK_KEY} (window=${DSC_TRIAL_WINDOW_SEC}s)"
+                        else
+                            log_i "Policy DSC mismatch (cur=${CUR_DSC_EN} -> eff=${EFF_DSC}) -> running single clean retrain"
+                        fi
+                        PLUG_RETRAIN_DONE=1
+                        retrain_dp_link_once 0
+                        sync_mcfr_for_dp_power 1
+                        enable_idle_usb3_autosuspend 500
+                        read_dp_debug_snapshot || true
+                    elif is_link_degraded && [ "$PLUG_RETRAIN_DONE" -eq 0 ] && [ "$PLUG_STEPDOWN_LOCKED" -eq 0 ]; then
+                        log_i "Cold-plug link degraded (got bw=$DP_BW_CODE/${EXPECTED_MAX_BW_CODE} lanes=$DP_LANE_CNT/${EXPECTED_LANES} bpp=$DP_BPP) -> running single auto retrain (max 1/plug)"
+                        PLUG_RETRAIN_DONE=1
+                        retrain_dp_link_once 0
+                        sync_mcfr_for_dp_power 1
+                        enable_idle_usb3_autosuspend 500
+                        read_dp_status
+                        if [ "$DP_ST" = "connected" ] && read_dp_debug_snapshot; then
+                            log_i "Post-retrain snapshot: state=$DP_STATE rate=$DP_LINK_RATE res=$DP_RES bpp=$DP_BPP bw=$DP_BW_CODE lanes=$DP_LANE_CNT/$DP_NUM_LANES v=$DP_VLVL p=$DP_PLVL"
+                        fi
                     fi
-                    PLUG_RETRAIN_DONE=1
-                    retrain_dp_link_once 0
-                    lock_external_refresh_rate
-                    enable_idle_usb3_autosuspend 500
-                    read_dp_debug_snapshot || true
-                elif is_link_degraded && [ "$PLUG_RETRAIN_DONE" -eq 0 ] && [ "$PLUG_STEPDOWN_LOCKED" -eq 0 ]; then
-                    log_i "Cold-plug link degraded (got bw=$DP_BW_CODE/${EXPECTED_MAX_BW_CODE} lanes=$DP_LANE_CNT/${EXPECTED_LANES} bpp=$DP_BPP) -> running single auto retrain (max 1/plug)"
-                    PLUG_RETRAIN_DONE=1
-                    retrain_dp_link_once 0
-                    lock_external_refresh_rate
-                    enable_idle_usb3_autosuspend 500
-                    read_dp_status
-                    if [ "$DP_ST" = "connected" ] && read_dp_debug_snapshot; then
-                        log_i "Post-retrain snapshot: state=$DP_STATE rate=$DP_LINK_RATE res=$DP_RES bpp=$DP_BPP bw=$DP_BW_CODE lanes=$DP_LANE_CNT/$DP_NUM_LANES v=$DP_VLVL p=$DP_PLVL"
-                    fi
-                fi
 
-                # Initial picture integrity gate (honors EFF_SINK_CRC / DPCD 0x0246 bit5)
-                if [ "$DP_ST" = "connected" ] && can_run_recovery; then
-                    if is_sink_black_confirmed 1; then
-                        recover_black_dp_link "$LAST_L0_ERR" "$LAST_L1_ERR" "$LAST_CRC_SUMMARY"
-                    elif [ -n "$LAST_CRC_SUMMARY" ]; then
-                        rm -f "$DP_FAULT_FILE" 2>/dev/null || true
-                        log_i "Link health verified on connect: $LAST_CRC_SUMMARY"
+                    # Initial picture integrity gate (honors EFF_SINK_CRC / DPCD 0x0246 bit5)
+                    if [ "$DP_ST" = "connected" ] && is_dp_actively_lit && can_run_recovery; then
+                        if is_sink_black_confirmed 1; then
+                            recover_black_dp_link "$LAST_L0_ERR" "$LAST_L1_ERR" "$LAST_CRC_SUMMARY"
+                        elif [ -n "$LAST_CRC_SUMMARY" ]; then
+                            rm -f "$DP_FAULT_FILE" 2>/dev/null || true
+                            log_i "Link health verified on connect: $LAST_CRC_SUMMARY"
+                        fi
                     fi
                 fi
                 publish_dock_profile
@@ -2265,84 +2506,111 @@ while true; do
             LAST_STEADY_SEC=$(read_uptime_sec)
             LAST_V3_CRC_SEC="$LAST_STEADY_SEC"
         else
+            # Fast zero-fork MCFR reconciliation on every wakeup (DRM uevent / config / state inotify)
+            MCFR_JUST_ENABLED=0
+            reconcile_dp_power_and_mcfr 0
+
             STEADY_INTERVAL=30
             [ -f "$DP_FAULT_FILE" ] && STEADY_INTERVAL=10
             [ "$DSC_TRIAL_ACTIVE" -eq 1 ] && STEADY_INTERVAL=5
+            if [ "$DP_EXT_MODE" != "disabled" ] && [ -n "$DP_SF_POWER_MODE" ] && [ "$DP_SF_POWER_MODE" != "On" ]; then
+                STEADY_INTERVAL=5
+            fi
             NOW_SEC=$(read_uptime_sec)
             if [ $((NOW_SEC - LAST_STEADY_SEC)) -ge "$STEADY_INTERVAL" ]; then
                 LAST_STEADY_SEC="$NOW_SEC"
                 pause_batterysecret_for_dp 1
                 enable_idle_usb3_autosuspend 500
-                ERR_NOW=$(count_severe_dp_errors)
-                [ "$ERR_NOW" -lt "$ERR_BASE" ] && ERR_BASE="$ERR_NOW"
-                ERR_DELTA=$((ERR_NOW - ERR_BASE))
-                ERR_BASE="$ERR_NOW"
-
-                if [ "$ERR_DELTA" -ge 2 ] && [ "$DSC_TRIAL_ACTIVE" -eq 1 ]; then
-                    handle_dsc_trial_failure "severe_link_training_errors"
-                    ERR_BASE=$(count_severe_dp_errors)
-                elif [ "$ERR_DELTA" -ge 2 ] && [ "$PLUG_RETRAIN_DONE" -eq 0 ] && [ "$PLUG_STEPDOWN_LOCKED" -eq 0 ]; then
-                    if read_dp_debug_snapshot; then
-                        read_typec_power_diag
-                        log_i "Severe DP errors detected (delta=$ERR_DELTA in ${STEADY_INTERVAL}s): state=$DP_STATE rate=$DP_LINK_RATE res=$DP_RES bpp=$DP_BPP bw=$DP_BW_CODE lanes=$DP_LANE_CNT/$DP_NUM_LANES v=$DP_VLVL p=$DP_PLVL ($TYPEC_DIAG)"
-                        if is_link_degraded || [ "$DP_TEST_REQ" = "DP_LINK_STATUS_UPDATED" ]; then
-                            log_i "Running single recovery retrain (max 1/plug)"
-                            PLUG_RETRAIN_DONE=1
-                            retrain_dp_link_once 0
-                            lock_external_refresh_rate
-                            enable_idle_usb3_autosuspend 500
-                            read_dp_debug_snapshot || true
-                            ERR_BASE=$(count_severe_dp_errors)
-                        fi
-                    fi
+                if [ "$MCFR_JUST_ENABLED" -eq 0 ]; then
+                    reconcile_dp_power_and_mcfr 1
                 fi
 
-                if [ -f "$DP_FAULT_FILE" ]; then
-                    if verify_recovered_link 64; then
-                        rm -f "$DP_FAULT_FILE" 2>/dev/null || true
-                        log_i "BLACK_SCREEN_GUARD: external link verified healthy in steady state ($DP_CRC_SUMMARY) -> cleared dp_link_fault"
-                    fi
-                elif can_run_recovery && probe_dp_lane_errors_light; then
-                    NEED_CRC_CHECK=0
-                    if [ "$DP_LANE_LOCK_OK" -eq 0 ]; then
-                        NEED_CRC_CHECK=1
-                    elif [ "$DP_MAX_LANE_ERR" -ge 64 ]; then
-                        NEED_CRC_CHECK=1
-                    elif is_link_degraded; then
-                        NEED_CRC_CHECK=1
-                    elif [ "$ERR_DELTA" -ge 1 ]; then
-                        NEED_CRC_CHECK=1
-                    elif [ "$DSC_TRIAL_ACTIVE" -eq 1 ]; then
-                        NEED_CRC_CHECK=1
-                    elif [ "$EFF_SINK_CRC" -eq 1 ] && [ "$DP_VLVL" -ge 3 ] && [ $((NOW_SEC - LAST_V3_CRC_SEC)) -ge 60 ]; then
-                        NEED_CRC_CHECK=1
-                        LAST_V3_CRC_SEC="$NOW_SEC"
-                    fi
-                    if [ "$NEED_CRC_CHECK" -eq 1 ]; then
-                        if is_sink_black_confirmed 0; then
-                            recover_black_dp_link "$LAST_L0_ERR" "$LAST_L1_ERR" "$LAST_CRC_SUMMARY"
-                            ERR_BASE=$(count_severe_dp_errors)
-                        elif [ "$DSC_TRIAL_ACTIVE" -eq 1 ] && [ $((NOW_SEC - DSC_TRIAL_START_SEC)) -ge "$DSC_TRIAL_WINDOW_SEC" ]; then
-                            handle_dsc_trial_success
+                if is_dp_actively_lit; then
+                    ERR_NOW=$(count_severe_dp_errors)
+                    [ "$ERR_NOW" -lt "$ERR_BASE" ] && ERR_BASE="$ERR_NOW"
+                    ERR_DELTA=$((ERR_NOW - ERR_BASE))
+                    ERR_BASE="$ERR_NOW"
+
+                    if [ "$ERR_DELTA" -ge 2 ] && [ "$DSC_TRIAL_ACTIVE" -eq 1 ]; then
+                        handle_dsc_trial_failure "severe_link_training_errors"
+                        ERR_BASE=$(count_severe_dp_errors)
+                    elif [ "$ERR_DELTA" -ge 2 ] && [ "$PLUG_RETRAIN_DONE" -eq 0 ] && [ "$PLUG_STEPDOWN_LOCKED" -eq 0 ]; then
+                        if read_dp_debug_snapshot; then
+                            read_typec_power_diag
+                            log_i "Severe DP errors detected (delta=$ERR_DELTA in ${STEADY_INTERVAL}s): state=$DP_STATE rate=$DP_LINK_RATE res=$DP_RES bpp=$DP_BPP bw=$DP_BW_CODE lanes=$DP_LANE_CNT/$DP_NUM_LANES v=$DP_VLVL p=$DP_PLVL ($TYPEC_DIAG)"
+                            if is_link_degraded || [ "$DP_TEST_REQ" = "DP_LINK_STATUS_UPDATED" ]; then
+                                log_i "Running single recovery retrain (max 1/plug)"
+                                PLUG_RETRAIN_DONE=1
+                                retrain_dp_link_once 0
+                                sync_mcfr_for_dp_power 1
+                                enable_idle_usb3_autosuspend 500
+                                read_dp_debug_snapshot || true
+                                ERR_BASE=$(count_severe_dp_errors)
+                            fi
                         fi
                     fi
-                    publish_dock_profile
+
+                    if [ -f "$DP_FAULT_FILE" ]; then
+                        if verify_recovered_link 64; then
+                            rm -f "$DP_FAULT_FILE" 2>/dev/null || true
+                            log_i "BLACK_SCREEN_GUARD: external link verified healthy in steady state ($DP_CRC_SUMMARY) -> cleared dp_link_fault"
+                        fi
+                    elif can_run_recovery && probe_dp_lane_errors_light; then
+                        NEED_CRC_CHECK=0
+                        if [ "$DP_LANE_LOCK_OK" -eq 0 ]; then
+                            NEED_CRC_CHECK=1
+                        elif [ "$DP_MAX_LANE_ERR" -ge 64 ]; then
+                            NEED_CRC_CHECK=1
+                        elif is_link_degraded; then
+                            NEED_CRC_CHECK=1
+                        elif [ "$ERR_DELTA" -ge 1 ]; then
+                            NEED_CRC_CHECK=1
+                        elif [ "$DSC_TRIAL_ACTIVE" -eq 1 ]; then
+                            NEED_CRC_CHECK=1
+                        elif [ "$EFF_SINK_CRC" -eq 1 ] && [ "$DP_VLVL" -ge 3 ] && [ $((NOW_SEC - LAST_V3_CRC_SEC)) -ge 60 ]; then
+                            NEED_CRC_CHECK=1
+                            LAST_V3_CRC_SEC="$NOW_SEC"
+                        fi
+                        if [ "$NEED_CRC_CHECK" -eq 1 ]; then
+                            if is_sink_black_confirmed 0; then
+                                recover_black_dp_link "$LAST_L0_ERR" "$LAST_L1_ERR" "$LAST_CRC_SUMMARY"
+                                ERR_BASE=$(count_severe_dp_errors)
+                            elif [ "$DSC_TRIAL_ACTIVE" -eq 1 ] && [ $((NOW_SEC - DSC_TRIAL_START_SEC)) -ge "$DSC_TRIAL_WINDOW_SEC" ]; then
+                                handle_dsc_trial_success
+                            fi
+                        fi
+                        publish_dock_profile
+                    fi
                 fi
             fi
         fi
 
-        if [ "$DSC_TRIAL_ACTIVE" -eq 1 ]; then
+        # Re-check config/state/DP right before sleeping to eliminate lost-wakeup stalls
+        # if config/state changed while a steady-state tick or settle window was executing.
+        reconcile_dp_power_and_mcfr 0
+        if [ -r "$DP_GUARD_CMD_FILE" ] || [ "$DP_ST" != "connected" ]; then
+            continue
+        fi
+
+        if [ "$MCFR_PENDING_SETTLE" -eq 1 ]; then
+            wait_dp_idle_or_event 1500
+            MCFR_PENDING_SETTLE=0
+            reconcile_dp_power_and_mcfr 1
+        elif [ "$DSC_TRIAL_ACTIVE" -eq 1 ]; then
             wait_dp_idle_or_event 5000
         elif [ -f "$DP_FAULT_FILE" ]; then
             wait_dp_idle_or_event 10000
+        elif [ "$DP_EXT_MODE" != "disabled" ] && [ -n "$DP_SF_POWER_MODE" ] && [ "$DP_SF_POWER_MODE" != "On" ]; then
+            wait_dp_idle_or_event 5000
         else
             wait_dp_idle_or_event 30000
         fi
     else
         if [ "$PREV_ST" = "connected" ]; then
             PREV_ST="disconnected"
+            DP_SF_POWER_MODE=""
+            sync_mcfr_for_dp_power
             if ! is_typec_plugged; then
-                restore_internal_refresh_rate
                 reset_link_bw_auto
                 resume_batterysecret_if_paused
                 rebind_usb2_hub_if_unbound
@@ -2354,13 +2622,16 @@ while true; do
             fi
         elif [ -z "$PREV_ST" ]; then
             PREV_ST="disconnected"
-            restore_internal_refresh_rate
+            DP_SF_POWER_MODE=""
+            sync_mcfr_for_dp_power
             reset_link_bw_auto
             if ! is_typec_plugged && ! has_typec_dp; then
                 resume_batterysecret_if_paused
                 rebind_usb2_hub_if_unbound
             fi
             publish_dock_profile
+        else
+            sync_mcfr_for_dp_power
         fi
         if has_typec_dp; then
             wait_dp_idle_or_event 500

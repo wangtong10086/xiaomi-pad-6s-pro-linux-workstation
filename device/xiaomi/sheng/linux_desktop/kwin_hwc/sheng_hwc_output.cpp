@@ -1,3 +1,8 @@
+#ifdef SHENG_HAVE_PIPEWIRE
+#include <pipewire/pipewire.h>
+#include <spa/utils/dict.h>
+#endif
+
 #include "sheng_hwc_output.h"
 
 #include "sheng_hwc_backend.h"
@@ -9,7 +14,9 @@
 #include "core/outputconfiguration.h"
 #include "core/renderbackend.h"
 #include "core/renderloop.h"
+#include "core/renderloop_p.h"
 #include "cursor.h"
+#include "effect/effecthandler.h"
 #include "main.h"
 #include "utils/softwarevsyncmonitor.h"
 #include "workspace.h"
@@ -26,10 +33,19 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace sheng_hwc {
 
 namespace {
+
+constexpr std::chrono::nanoseconds kVidcProbeLeadNs = std::chrono::milliseconds(1500);
+constexpr std::chrono::nanoseconds kVidcProbeIntervalNs = std::chrono::milliseconds(400);
+constexpr std::chrono::nanoseconds kMediaHoldNs = std::chrono::milliseconds(1500);
+constexpr std::chrono::nanoseconds kIdleMidThresholdNs = std::chrono::milliseconds(2000);
+constexpr std::chrono::nanoseconds kIdleDeepThresholdNs = std::chrono::milliseconds(4000);
+constexpr int kIdleMidRefreshMhz = 30000;
+constexpr int kIdleDeepRefreshMhz = 20000;
 
 std::chrono::nanoseconds steadyNowNs()
 {
@@ -38,7 +54,80 @@ std::chrono::nanoseconds steadyNowNs()
 
 int watchdogIntervalMs(int refreshMhz)
 {
-    return std::clamp(2'000'000 / std::max(1, refreshMhz) + 6, 16, 60);
+    return std::clamp(2'000'000 / std::max(1, refreshMhz) + 12, 20, 130);
+}
+
+bool readVidcIrqTotal(uint64_t &outTotal)
+{
+    const int fd = ::open("/proc/interrupts", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    char buf[4096];
+    char line[512];
+    size_t lineLen = 0;
+    bool found = false;
+
+    auto checkLine = [&](const char *s, size_t len) -> bool {
+        if (len < 8 || !std::strstr(s, "msm-vidc")) {
+            return false;
+        }
+        const char *colon = std::strchr(s, ':');
+        if (!colon) {
+            return false;
+        }
+        const char *p = colon + 1;
+        uint64_t sum = 0;
+        bool anyNum = false;
+        while (*p) {
+            while (*p == ' ' || *p == '\t') {
+                ++p;
+            }
+            if (*p < '0' || *p > '9') {
+                break;
+            }
+            uint64_t val = 0;
+            while (*p >= '0' && *p <= '9') {
+                val = val * 10u + static_cast<uint64_t>(*p - '0');
+                ++p;
+            }
+            sum += val;
+            anyNum = true;
+        }
+        if (anyNum) {
+            outTotal = sum;
+            return true;
+        }
+        return false;
+    };
+
+    while (!found) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                line[lineLen] = '\0';
+                if (checkLine(line, lineLen)) {
+                    found = true;
+                    break;
+                }
+                lineLen = 0;
+            } else if (lineLen + 1 < sizeof(line)) {
+                line[lineLen++] = buf[i];
+            }
+        }
+    }
+    if (!found && lineLen > 0) {
+        line[lineLen] = '\0';
+        found = checkLine(line, lineLen);
+    }
+    ::close(fd);
+    return found;
 }
 
 bool isBuiltInPanelSize(const QSize &pixelSize)
@@ -79,6 +168,258 @@ qreal defaultScaleForSize(const QSize &pixelSize, qreal builtInScale)
 
 } // namespace
 
+struct ShengHwcOutput::PipeWireAudioMonitor
+{
+    explicit PipeWireAudioMonitor(ShengHwcOutput *owner)
+        : m_owner(owner)
+    {
+        m_reconnectTimer.setSingleShot(true);
+        m_reconnectTimer.setInterval(5000);
+        QObject::connect(&m_reconnectTimer, &QTimer::timeout, owner, [this]() {
+            connectToPipeWire();
+        });
+        connectToPipeWire();
+    }
+
+    ~PipeWireAudioMonitor()
+    {
+        m_reconnectTimer.stop();
+        disconnectPipeWire();
+    }
+
+    void connectToPipeWire()
+    {
+#ifdef SHENG_HAVE_PIPEWIRE
+        if (m_core) {
+            return;
+        }
+        static bool s_pwInited = false;
+        if (!s_pwInited) {
+            pw_init(nullptr, nullptr);
+            s_pwInited = true;
+        }
+        m_loop = pw_loop_new(nullptr);
+        if (!m_loop) {
+            m_reconnectTimer.start();
+            return;
+        }
+        pw_loop_enter(m_loop);
+        m_context = pw_context_new(m_loop, nullptr, 0);
+        if (!m_context) {
+            disconnectPipeWire();
+            m_reconnectTimer.start();
+            return;
+        }
+        m_core = pw_context_connect(m_context, nullptr, 0);
+        if (!m_core) {
+            disconnectPipeWire();
+            m_reconnectTimer.start();
+            return;
+        }
+
+        m_coreEvents = {};
+        m_coreEvents.version = PW_VERSION_CORE_EVENTS;
+        m_coreEvents.error = &PipeWireAudioMonitor::onCoreError;
+        pw_core_add_listener(m_core, &m_coreListener, &m_coreEvents, this);
+
+        m_registry = pw_core_get_registry(m_core, PW_VERSION_REGISTRY, 0);
+        if (!m_registry) {
+            disconnectPipeWire();
+            m_reconnectTimer.start();
+            return;
+        }
+        m_registryEvents = {};
+        m_registryEvents.version = PW_VERSION_REGISTRY_EVENTS;
+        m_registryEvents.global = &PipeWireAudioMonitor::onRegistryGlobal;
+        m_registryEvents.global_remove = &PipeWireAudioMonitor::onRegistryGlobalRemove;
+        pw_registry_add_listener(m_registry, &m_registryListener, &m_registryEvents, this);
+
+        pw_loop_iterate(m_loop, 0);
+
+        const int pwFd = pw_loop_get_fd(m_loop);
+        if (pwFd >= 0) {
+            m_notifier = std::make_unique<QSocketNotifier>(pwFd, QSocketNotifier::Read, m_owner);
+            QObject::connect(m_notifier.get(), &QSocketNotifier::activated, m_owner, [this]() {
+                if (m_loop && !m_disconnectQueued) {
+                    pw_loop_iterate(m_loop, 0);
+                }
+            });
+        }
+#endif
+    }
+
+    void disconnectPipeWire()
+    {
+#ifdef SHENG_HAVE_PIPEWIRE
+        m_disconnectQueued = false;
+        if (m_notifier) {
+            m_notifier->setEnabled(false);
+            m_notifier.reset();
+        }
+        for (auto &[id, watched] : m_watchedSinks) {
+            if (watched) {
+                spa_hook_remove(&watched->listener);
+                if (watched->node) {
+                    pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(watched->node));
+                    watched->node = nullptr;
+                }
+            }
+        }
+        m_watchedSinks.clear();
+        if (m_registry) {
+            spa_hook_remove(&m_registryListener);
+            pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(m_registry));
+            m_registry = nullptr;
+        }
+        if (m_core) {
+            spa_hook_remove(&m_coreListener);
+            pw_core_disconnect(m_core);
+            m_core = nullptr;
+        }
+        if (m_context) {
+            pw_context_destroy(m_context);
+            m_context = nullptr;
+        }
+        if (m_loop) {
+            pw_loop_leave(m_loop);
+            pw_loop_destroy(m_loop);
+            m_loop = nullptr;
+        }
+        if (m_anyRunning) {
+            m_anyRunning = false;
+            m_owner->setPipeWireAudioActive(false);
+        }
+#endif
+    }
+
+private:
+#ifdef SHENG_HAVE_PIPEWIRE
+    struct WatchedSink {
+        PipeWireAudioMonitor *monitor = nullptr;
+        uint32_t id = 0;
+        struct pw_node *node = nullptr;
+        struct spa_hook listener{};
+        bool running = false;
+    };
+
+    void updateAudioRunningState()
+    {
+        bool any = false;
+        for (const auto &[id, watched] : m_watchedSinks) {
+            if (watched && watched->running) {
+                any = true;
+                break;
+            }
+        }
+        if (any != m_anyRunning) {
+            m_anyRunning = any;
+            m_owner->setPipeWireAudioActive(any);
+        }
+    }
+
+    static void onCoreError(void *data, uint32_t id, int seq, int res, const char *message)
+    {
+        (void)seq;
+        (void)res;
+        (void)message;
+        auto *self = static_cast<PipeWireAudioMonitor *>(data);
+        if (!self || id != PW_ID_CORE || self->m_disconnectQueued) {
+            return;
+        }
+        self->m_disconnectQueued = true;
+        QMetaObject::invokeMethod(self->m_owner, [self]() {
+            self->disconnectPipeWire();
+            self->m_reconnectTimer.start();
+        }, Qt::QueuedConnection);
+    }
+
+    static void onNodeInfo(void *data, const struct pw_node_info *info)
+    {
+        auto *watched = static_cast<WatchedSink *>(data);
+        if (!watched || !watched->monitor || !info) {
+            return;
+        }
+        const bool isRunning = (info->state == PW_NODE_STATE_RUNNING);
+        if (watched->running != isRunning) {
+            watched->running = isRunning;
+            watched->monitor->updateAudioRunningState();
+        }
+    }
+
+    static void onRegistryGlobal(void *data, uint32_t id, uint32_t permissions,
+                                 const char *type, uint32_t version, const struct spa_dict *props)
+    {
+        (void)permissions;
+        (void)version;
+        auto *self = static_cast<PipeWireAudioMonitor *>(data);
+        if (!self || !self->m_registry || !type || !props) {
+            return;
+        }
+        if (std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) {
+            return;
+        }
+        const char *mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+        if (!mediaClass || std::strcmp(mediaClass, "Audio/Sink") != 0) {
+            return;
+        }
+        if (self->m_watchedSinks.find(id) != self->m_watchedSinks.end()) {
+            return;
+        }
+        auto *node = static_cast<struct pw_node *>(
+            pw_registry_bind(self->m_registry, id, type, PW_VERSION_NODE, 0));
+        if (!node) {
+            return;
+        }
+        auto watched = std::make_unique<WatchedSink>();
+        watched->monitor = self;
+        watched->id = id;
+        watched->node = node;
+        self->m_nodeEvents = {};
+        self->m_nodeEvents.version = PW_VERSION_NODE_EVENTS;
+        self->m_nodeEvents.info = &PipeWireAudioMonitor::onNodeInfo;
+        pw_node_add_listener(node, &watched->listener, &self->m_nodeEvents, watched.get());
+        self->m_watchedSinks.emplace(id, std::move(watched));
+    }
+
+    static void onRegistryGlobalRemove(void *data, uint32_t id)
+    {
+        auto *self = static_cast<PipeWireAudioMonitor *>(data);
+        if (!self) {
+            return;
+        }
+        auto it = self->m_watchedSinks.find(id);
+        if (it == self->m_watchedSinks.end()) {
+            return;
+        }
+        if (it->second) {
+            spa_hook_remove(&it->second->listener);
+            if (it->second->node) {
+                pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(it->second->node));
+                it->second->node = nullptr;
+            }
+        }
+        self->m_watchedSinks.erase(it);
+        self->updateAudioRunningState();
+    }
+
+    struct pw_loop *m_loop = nullptr;
+    struct pw_context *m_context = nullptr;
+    struct pw_core *m_core = nullptr;
+    struct spa_hook m_coreListener{};
+    struct pw_core_events m_coreEvents{};
+    struct pw_registry *m_registry = nullptr;
+    struct spa_hook m_registryListener{};
+    struct pw_registry_events m_registryEvents{};
+    struct pw_node_events m_nodeEvents{};
+    std::unordered_map<uint32_t, std::unique_ptr<WatchedSink>> m_watchedSinks;
+    std::unique_ptr<QSocketNotifier> m_notifier;
+    bool m_anyRunning = false;
+    bool m_disconnectQueued = false;
+#endif
+    ShengHwcOutput *const m_owner;
+    QTimer m_reconnectTimer;
+};
+
 ShengHwcOutput::ShengHwcOutput(ShengHwcBackend *backend, const QSize &pixelSize, qreal scale, int refreshMhz)
     : KWin::Output(backend)
     , m_backend(backend)
@@ -105,6 +446,12 @@ ShengHwcOutput::ShengHwcOutput(ShengHwcBackend *backend, const QSize &pixelSize,
 
     const int effectiveRefresh = refreshMhz > 0 ? refreshMhz : 144000;
     const auto modeList = buildAdaptiveModes(pixelSize, effectiveRefresh);
+    m_baseRefreshMhz = effectiveRefresh;
+    m_lastInputActivityNs = steadyNowNs();
+
+    bool paceValid = false;
+    const int paceEnv = qEnvironmentVariableIntValue("SHENG_HWC_IDLE_PACE", &paceValid);
+    m_idlePacingEnabled = !(paceValid && paceEnv == 0);
 
     m_renderLoop->setRefreshRate(effectiveRefresh);
     m_renderLoop->setPresentationSafetyMargin(
@@ -134,10 +481,15 @@ ShengHwcOutput::ShengHwcOutput(ShengHwcBackend *backend, const QSize &pixelSize,
     m_perfLogEnabled = qEnvironmentVariableIntValue("SHENG_HWC_PERF_LOG") != 0;
     m_hwNightLightEnabled = qEnvironmentVariableIntValue("SHENG_HW_NIGHTLIGHT") == 1
         && qEnvironmentVariableIntValue("SHENG_SW_NIGHTLIGHT") != 1;
+
+    if (m_idlePacingEnabled) {
+        m_pwAudioMonitor = std::make_unique<PipeWireAudioMonitor>(this);
+    }
 }
 
 ShengHwcOutput::~ShengHwcOutput()
 {
+    m_pwAudioMonitor.reset();
     detachExternalVsync();
 }
 
@@ -312,6 +664,10 @@ void ShengHwcOutput::updateGeometryFromSwapchain(const QSize &pixelSize, int ref
     next.currentMode = m_peakMode;
     next.scale = effectiveScale;
 
+    m_baseRefreshMhz = effectiveRefresh;
+    m_lastInputActivityNs = steadyNowNs();
+    m_haveVidcIrqBaseline = false;
+    m_idlePaceTier = IdlePaceTier::None;
     m_renderLoop->setRefreshRate(effectiveRefresh);
     m_renderLoop->setPresentationSafetyMargin(
         effectiveRefresh <= 65000 ? std::chrono::milliseconds(3) : std::chrono::microseconds(1500));
@@ -375,6 +731,10 @@ void ShengHwcOutput::applyChanges(const KWin::OutputConfiguration &config)
 
     setState(next);
     if (next.currentMode) {
+        m_baseRefreshMhz = next.currentMode->refreshRate();
+        m_lastInputActivityNs = steadyNowNs();
+        m_haveVidcIrqBaseline = false;
+        m_idlePaceTier = IdlePaceTier::None;
         m_renderLoop->setRefreshRate(next.currentMode->refreshRate());
         m_vsyncMonitor->setRefreshRate(next.currentMode->refreshRate());
         m_frameWatchdogTimer.setInterval(watchdogIntervalMs(next.currentMode->refreshRate()));
@@ -454,6 +814,10 @@ void ShengHwcOutput::attachExternalVsync(int shmFd, int eventFd, int refreshMhz)
     connect(m_vsyncNotifier.get(), &QSocketNotifier::activated, this, &ShengHwcOutput::onExternalVsyncReadable);
 
     if (refreshMhz > 0) {
+        m_baseRefreshMhz = refreshMhz;
+        m_lastInputActivityNs = steadyNowNs();
+        m_haveVidcIrqBaseline = false;
+        m_idlePaceTier = IdlePaceTier::None;
         m_renderLoop->setRefreshRate(refreshMhz);
         m_vsyncMonitor->setRefreshRate(refreshMhz);
         m_frameWatchdogTimer.setInterval(watchdogIntervalMs(refreshMhz));
@@ -527,15 +891,30 @@ void ShengHwcOutput::setVisibilityInhibited(bool inhibited)
         }
     } else {
         m_visibilityPollTimer.stop();
+        m_lastInputActivityNs = steadyNowNs();
+        m_haveVidcIrqBaseline = false;
+        m_idlePaceTier = IdlePaceTier::None;
+        m_baseRefreshMhz = m_nominalRefreshMhz;
+        m_renderLoop->setRefreshRate(m_nominalRefreshMhz);
+        m_renderLoop->setPresentationSafetyMargin(
+            m_nominalRefreshMhz <= 65000 ? std::chrono::milliseconds(3) : std::chrono::microseconds(1500));
         m_renderLoop->uninhibit();
         if (auto *egl = m_backend->eglBackend()) {
             egl->scheduleFullRepaint(this);
         }
         m_renderLoop->scheduleRepaint();
-        // Promote hardware cursor now that SurfaceFlinger has an active visible surface.
-        QMetaObject::invokeMethod(this, []() {
+        // Promote hardware cursor now that SurfaceFlinger has an active visible surface,
+        // then trigger a lightweight primary repaint so static desktops promote straight to
+        // multi-plane direct scanout once the hardware cursor layer is enabled.
+        QMetaObject::invokeMethod(this, [this]() {
             if (auto *cursors = KWin::Cursors::self()) {
                 Q_EMIT cursors->currentCursorChanged(cursors->currentCursor());
+            }
+            if (m_backend && m_backend->eglBackend()) {
+                if (KWin::OutputLayer *primary = m_backend->eglBackend()->primaryLayer(this)) {
+                    primary->addRepaint(QRect(0, 0, 1, 1));
+                    m_renderLoop->scheduleRepaint();
+                }
             }
         }, Qt::QueuedConnection);
     }
@@ -614,30 +993,160 @@ void ShengHwcOutput::completePendingFrame(std::chrono::nanoseconds timestamp)
     }
 }
 
-void ShengHwcOutput::syncRenderLoopRefreshFromShm(uint64_t shmPeriodNs)
+void ShengHwcOutput::notifyUserActivity()
 {
-    if (shmPeriodNs < 4'000'000ULL || shmPeriodNs > 50'000'000ULL) {
+    const auto now = steadyNowNs();
+    m_lastInputActivityNs = now;
+    m_haveVidcIrqBaseline = false;
+    const bool wasIdle = (m_idlePaceTier != IdlePaceTier::None);
+    if (m_baseRefreshMhz < m_nominalRefreshMhz) {
+        m_baseRefreshMhz = m_nominalRefreshMhz;
+    }
+    if (!wasIdle && std::abs(m_renderLoop->refreshRate() - m_baseRefreshMhz) < 1000) {
         return;
     }
-    const int liveMhz = std::clamp<int>(
-        static_cast<int>(std::llround(1'000'000'000'000.0 / static_cast<double>(shmPeriodNs))),
-        24000,
-        240000);
-    if (std::abs(liveMhz - m_renderLoop->refreshRate()) >= 2000) {
-        m_renderLoop->setRefreshRate(liveMhz);
+    applyEffectiveRefreshRate(now, /*wakeRenderLoopTimer=*/true, "input");
+}
+
+void ShengHwcOutput::notifyMediaActivity()
+{
+    const auto now = steadyNowNs();
+    m_lastMediaActivityNs = now;
+    const int minMediaMhz = std::min(m_nominalRefreshMhz, 60000);
+    if (m_idlePaceTier == IdlePaceTier::None && m_renderLoop->refreshRate() >= minMediaMhz - 1000) {
+        return;
+    }
+    applyEffectiveRefreshRate(now, /*wakeRenderLoopTimer=*/true, "media");
+}
+
+void ShengHwcOutput::setPipeWireAudioActive(bool active)
+{
+    const auto now = steadyNowNs();
+    const bool changed = (m_pipewireAudioActive != active);
+    m_pipewireAudioActive = active;
+    if (active) {
+        m_lastMediaActivityNs = now;
+        applyEffectiveRefreshRate(now, /*wakeRenderLoopTimer=*/true, "audio");
+    } else if (changed) {
+        m_lastMediaActivityNs = now;
+    }
+}
+
+void ShengHwcOutput::probeVidcVideoDecodeActive(std::chrono::nanoseconds now)
+{
+    if (m_lastVidcProbeNs.count() > 0 && now >= m_lastVidcProbeNs
+        && (now - m_lastVidcProbeNs) < kVidcProbeIntervalNs) {
+        return;
+    }
+    m_lastVidcProbeNs = now;
+
+    uint64_t total = 0;
+    if (!readVidcIrqTotal(total)) {
+        return;
+    }
+    if (m_haveVidcIrqBaseline && total > m_lastVidcIrqCount) {
+        m_lastMediaActivityNs = now;
+    }
+    m_lastVidcIrqCount = total;
+    m_haveVidcIrqBaseline = true;
+}
+
+void ShengHwcOutput::applyEffectiveRefreshRate(std::chrono::nanoseconds now, bool wakeRenderLoopTimer, const char *wakeReason)
+{
+    const int baseMhz = std::clamp(m_baseRefreshMhz > 0 ? m_baseRefreshMhz : m_nominalRefreshMhz, 10000, 240000);
+    IdlePaceTier desiredTier = IdlePaceTier::None;
+    int desiredMhz = baseMhz;
+
+    const bool interactiveEffect = (KWin::workspace() && KWin::workspace()->moveResizeWindow() != nullptr)
+        || (KWin::effects && (KWin::effects->blocksDirectScanout() || KWin::effects->hasActiveFullScreenEffect()));
+
+    if (m_idlePacingEnabled && !interactiveEffect && !m_inhibitedByVisibility) {
+        const auto inputIdleNs = (m_lastInputActivityNs.count() > 0 && now >= m_lastInputActivityNs)
+            ? (now - m_lastInputActivityNs)
+            : std::chrono::nanoseconds::zero();
+
+        if (inputIdleNs >= kVidcProbeLeadNs && !m_pipewireAudioActive) {
+            probeVidcVideoDecodeActive(now);
+        }
+
+        const bool interactiveActive = (inputIdleNs < kIdleMidThresholdNs);
+        const bool mediaActive = m_pipewireAudioActive
+            || (m_lastMediaActivityNs.count() > 0 && now >= m_lastMediaActivityNs
+                && (now - m_lastMediaActivityNs) < kMediaHoldNs);
+
+        if (interactiveActive) {
+            // Keep interactive input responsive even if SF is still transitioning out of 30Hz Low30.
+            if (desiredMhz < 55000 && m_nominalRefreshMhz >= 55000) {
+                desiredMhz = m_nominalRefreshMhz;
+            }
+        } else if (mediaActive) {
+            // Ensure active video/audio playback exits Android's Low30 (30Hz) tier cleanly.
+            if (desiredMhz < 55000 && m_nominalRefreshMhz >= 55000) {
+                desiredMhz = std::min(m_nominalRefreshMhz, 60000);
+            }
+        } else if (inputIdleNs >= kIdleDeepThresholdNs) {
+            desiredTier = IdlePaceTier::Deep20;
+            desiredMhz = std::min(baseMhz, kIdleDeepRefreshMhz);
+        } else if (inputIdleNs >= kIdleMidThresholdNs) {
+            desiredTier = IdlePaceTier::Mid30;
+            desiredMhz = std::min(baseMhz, kIdleMidRefreshMhz);
+        }
+    }
+
+    const IdlePaceTier prevTier = m_idlePaceTier;
+    m_idlePaceTier = desiredTier;
+
+    if (prevTier != desiredTier) {
+        if (desiredTier == IdlePaceTier::None) {
+            qInfo("ShengHwcOutput: idle pacing -> active (%dmHz, reason=%s)",
+                  desiredMhz, wakeReason ? wakeReason : (interactiveEffect ? "effect" : "media"));
+        } else {
+            qInfo("ShengHwcOutput: idle pacing -> %s (%dmHz)",
+                  desiredTier == IdlePaceTier::Deep20 ? "20Hz" : "30Hz", desiredMhz);
+        }
+    }
+
+    if (std::abs(desiredMhz - m_renderLoop->refreshRate()) >= 1000) {
+        m_renderLoop->setRefreshRate(desiredMhz);
         m_renderLoop->setPresentationSafetyMargin(
-            liveMhz <= 65000 ? std::chrono::milliseconds(3) : std::chrono::microseconds(1500));
-        m_vsyncMonitor->setRefreshRate(liveMhz);
-        m_frameWatchdogTimer.setInterval(watchdogIntervalMs(liveMhz));
+            desiredMhz <= 65000 ? std::chrono::milliseconds(3) : std::chrono::microseconds(1500));
+        m_vsyncMonitor->setRefreshRate(desiredMhz);
+        m_frameWatchdogTimer.setInterval(watchdogIntervalMs(std::max(desiredMhz, 20000)));
     }
-    // Keep Output::refreshRate() (and therefore wp_presentation_feedback's refresh duration)
-    // synchronized with live adaptive pacing WITHOUT emitting currentModeChanged/KScreen churn
-    // so Chrome's Viz BeginFrameSource and VideoRendererAlgorithm see the exact 16.67ms
-    // window at 60Hz instead of dropping 60fps video frames against a stale 6.94ms interval.
-    const auto targetMode = (liveMhz <= 65000 && m_adaptiveLowMode) ? m_adaptiveLowMode : m_peakMode;
-    if (targetMode && m_state.currentMode != targetMode) {
-        m_state.currentMode = targetMode;
+
+    // When waking from idle pacing back to active (first mouse/key/touch or media start),
+    // immediately cancel any long idle compositeTimer (e.g. 50ms) and reschedule at the new
+    // native refresh interval so the next frame dispatches within <1ms.
+    if (wakeRenderLoopTimer && prevTier != IdlePaceTier::None && desiredTier == IdlePaceTier::None
+        && !m_inhibitedByVisibility) {
+        if (auto *rlp = KWin::RenderLoopPrivate::get(m_renderLoop.get())) {
+            if (rlp->compositeTimer.isActive()) {
+                rlp->compositeTimer.stop();
+                rlp->nextPresentationTimestamp = rlp->lastPresentationTimestamp;
+                rlp->scheduleRepaint(rlp->lastPresentationTimestamp);
+            }
+        }
     }
+}
+
+void ShengHwcOutput::syncRenderLoopRefreshFromShm(uint64_t shmPeriodNs)
+{
+    if (shmPeriodNs >= 4'000'000ULL && shmPeriodNs <= 100'000'000ULL) {
+        const int liveMhz = std::clamp<int>(
+            static_cast<int>(std::llround(1'000'000'000'000.0 / static_cast<double>(shmPeriodNs))),
+            10000,
+            240000);
+        m_baseRefreshMhz = liveMhz;
+        // Keep Output::refreshRate() (and therefore wp_presentation_feedback's refresh duration)
+        // synchronized with live adaptive pacing WITHOUT emitting currentModeChanged/KScreen churn
+        // so Chrome's Viz BeginFrameSource and VideoRendererAlgorithm see the exact 16.67ms
+        // window at 60Hz instead of dropping 60fps video frames against a stale 6.94ms interval.
+        const auto targetMode = (liveMhz <= 65000 && m_adaptiveLowMode) ? m_adaptiveLowMode : m_peakMode;
+        if (targetMode && m_state.currentMode != targetMode) {
+            m_state.currentMode = targetMode;
+        }
+    }
+    applyEffectiveRefreshRate(steadyNowNs(), /*wakeRenderLoopTimer=*/false, nullptr);
 }
 
 void ShengHwcOutput::present(const std::shared_ptr<KWin::OutputFrame> &frame, bool frameSubmitted, uint64_t slotBusySkips)
@@ -667,9 +1176,9 @@ void ShengHwcOutput::present(const std::shared_ptr<KWin::OutputFrame> &frame, bo
         syncRenderLoopRefreshFromShm(shmPeriodNs);
         // Use live Choreographer / external software-paced VSync period when valid (handles
         // 144Hz <-> 60Hz and external 120Hz <-> 60Hz adaptive switching cleanly).
-        const int64_t fallbackPeriodNs = 1'000'000'000'000LL / std::max<int64_t>(1, m_renderLoop->refreshRate());
+        const int64_t fallbackPeriodNs = 1'000'000'000'000LL / std::max<int64_t>(1, m_baseRefreshMhz);
         const auto framePeriodNs = std::chrono::nanoseconds(
-            (shmPeriodNs >= 4'000'000ULL && shmPeriodNs <= 50'000'000ULL)
+            (shmPeriodNs >= 4'000'000ULL && shmPeriodNs <= 100'000'000ULL)
                 ? static_cast<int64_t>(shmPeriodNs)
                 : fallbackPeriodNs);
         const auto maxStale = framePeriodNs * 3;
@@ -684,9 +1193,9 @@ void ShengHwcOutput::present(const std::shared_ptr<KWin::OutputFrame> &frame, bo
         if (haveRecentExternal || haveRecentShm) {
             m_softwareFallbackActive = false;
             const int liveWatchdogMs = std::clamp<int>(
-                static_cast<int>((framePeriodNs.count() * 3) / 1'000'000LL) + 8,
+                static_cast<int>((framePeriodNs.count() * 3) / 1'000'000LL) + 12,
                 24,
-                75);
+                130);
             m_pendingFrameDeadlineNs = now + std::chrono::milliseconds(liveWatchdogMs);
             if (!m_frameWatchdogTimer.isActive()) {
                 m_frameWatchdogTimer.start(liveWatchdogMs);
@@ -704,6 +1213,7 @@ void ShengHwcOutput::present(const std::shared_ptr<KWin::OutputFrame> &frame, bo
         return;
     }
 
+    applyEffectiveRefreshRate(steadyNowNs(), /*wakeRenderLoopTimer=*/false, nullptr);
     m_softwareFallbackActive = false;
     m_vsyncMonitor->arm();
 }

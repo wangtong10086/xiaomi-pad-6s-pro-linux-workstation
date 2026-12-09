@@ -2701,9 +2701,46 @@ exec env QSG_RHI_BACKEND=opengl /usr/local/bin/kwin_wayland_sheng \
 KWIN_WRAP_EOF
 }
 
+reset_kwin_showing_desktop() {
+    [ -S /tmp/xdg-runtime-droid/bus ] || return 0
+    command -v dbus-send >/dev/null 2>&1 || return 0
+    _sd_state=$(timeout 2 setpriv --reuid=1000 --regid=100 --init-groups env -i \
+        PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/tmp/xdg-runtime-droid \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/xdg-runtime-droid/bus \
+        dbus-send --session --dest=org.kde.KWin --type=method_call \
+        --print-reply=literal --reply-timeout=1500 \
+        /KWin org.freedesktop.DBus.Properties.Get \
+        string:org.kde.KWin string:showingDesktop 2>/dev/null || true)
+    case "$_sd_state" in
+        *true*)
+            timeout 2 setpriv --reuid=1000 --regid=100 --init-groups env -i \
+                PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/tmp/xdg-runtime-droid \
+                DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/xdg-runtime-droid/bus \
+                dbus-send --session --dest=org.kde.KWin --type=method_call \
+                --print-reply=literal --reply-timeout=1500 \
+                /KWin org.kde.KWin.showDesktop boolean:false >/dev/null 2>&1 || true
+            ;;
+    esac
+}
+
+ping_session_dbus_service() {
+    _svc="$1"
+    _path="$2"
+    [ -S /tmp/xdg-runtime-droid/bus ] || return 0
+    command -v dbus-send >/dev/null 2>&1 || return 0
+    timeout 3 setpriv --reuid=1000 --regid=100 --init-groups env -i \
+        PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/tmp/xdg-runtime-droid \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/xdg-runtime-droid/bus \
+        dbus-send --session --dest="$_svc" --type=method_call \
+        --print-reply=literal --reply-timeout=2500 \
+        "$_path" org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1
+}
+
 launch_plasmashell_only() {
     ensure_gui_cgroup
+    reset_kwin_showing_desktop
     rm -f /tmp/xdg-runtime-droid/kwin_wayland* 2>/dev/null || true
+    [ -s /tmp/plasma-session.log ] && cp -f /tmp/plasma-session.log /tmp/plasma-session.prev.log 2>/dev/null || true
     : > /tmp/plasma-session.log
     chown 1000:100 /tmp/plasma-session.log
     chmod 0664 /tmp/plasma-session.log
@@ -2990,6 +3027,7 @@ run_supervisor() {
     _fail_streak=0
     _kw_pid=""
     _pl_pid=""
+    _pl_seen_pid=""
     while [ ! -f "$STOP_FLAG" ]; do
         if is_gui_cgroup_frozen; then
             sleep 30
@@ -3024,6 +3062,7 @@ run_supervisor() {
                 warm_open_kwallet
                 _kw_pid=$(pgrep -u droid -f "/usr/local/bin/kwin_wayland_sheng" 2>/dev/null | head -n 1 || true)
                 _pl_pid=$(pgrep -u droid -x plasmashell 2>/dev/null | head -n 1 || true)
+                _pl_seen_pid=""
                 _fail_streak=$((_fail_streak + 1))
                 [ "$_fail_streak" -gt 4 ] && sleep 10
                 continue
@@ -3047,11 +3086,41 @@ run_supervisor() {
                 if [ -z "$_pl_pid" ] && [ -n "$_kw_pid" ] && kill -0 "$_kw_pid" 2>/dev/null; then
                     printf '%s supervisor: plasmashell down, respawning\n' "$(date '+%F %T' 2>/dev/null || true)"
                     launch_plasmashell_only
+                    _pl_seen_pid=""
                     _fail_streak=$((_fail_streak + 1))
                     [ "$_fail_streak" -gt 4 ] && sleep 10
                     continue
                 fi
             else
+                if [ "$_pl_pid" = "$_pl_seen_pid" ] && [ -S /tmp/xdg-runtime-droid/bus ]; then
+                    if ! ping_session_dbus_service org.kde.plasmashell /PlasmaShell; then
+                        if ! is_gui_cgroup_frozen && [ ! -f "$STOP_FLAG" ]; then
+                            sleep 5
+                            [ -f "$STOP_FLAG" ] && break
+                            is_gui_cgroup_frozen && { sleep 15; continue; }
+                            _pl_cur=$(pgrep -u droid -x plasmashell 2>/dev/null | head -n 1 || true)
+                            if [ -n "$_pl_cur" ] && [ "$_pl_cur" = "$_pl_pid" ] && \
+                               kill -0 "$_kw_pid" 2>/dev/null && \
+                               ! ping_session_dbus_service org.kde.plasmashell /PlasmaShell && \
+                               ! is_gui_cgroup_frozen && \
+                               ping_session_dbus_service org.kde.KWin /KWin; then
+                                printf '%s supervisor: plasmashell pid=%s unresponsive on DBus, killing and respawning\n' "$(date '+%F %T' 2>/dev/null || true)" "$_pl_pid"
+                                kill -TERM "$_pl_pid" >/dev/null 2>&1 || true
+                                sleep 1
+                                kill -0 "$_pl_pid" 2>/dev/null && kill -KILL "$_pl_pid" >/dev/null 2>&1 || true
+                                sleep 0.3
+                                launch_plasmashell_only
+                                _pl_pid=""
+                                _pl_seen_pid=""
+                                _fail_streak=$((_fail_streak + 1))
+                                [ "$_fail_streak" -gt 4 ] && sleep 10
+                                continue
+                            fi
+                        fi
+                    fi
+                else
+                    _pl_seen_pid="$_pl_pid"
+                fi
                 _fail_streak=0
             fi
         fi
@@ -3115,6 +3184,8 @@ case "$ACTION" in
         init_common_dirs_and_configs
         pkill -u droid -x plasmashell >/dev/null 2>&1 || true
         sleep 0.5
+        pkill -KILL -u droid -x plasmashell >/dev/null 2>&1 || true
+        sleep 0.2
         if [ -S /tmp/xdg-runtime-droid/wayland-0 ] && pgrep -u droid -f "/usr/local/bin/kwin_wayland_sheng" >/dev/null 2>&1; then
             launch_plasmashell_only
             _w=0

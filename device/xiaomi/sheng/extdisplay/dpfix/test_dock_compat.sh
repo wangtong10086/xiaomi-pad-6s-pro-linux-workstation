@@ -71,7 +71,11 @@ reset_mock_env() {
         "$TMP_ROOT/env/bin"
 
     echo "connected" > "$TMP_ROOT/env/sys/drm/status"
+    echo "enabled" > "$TMP_ROOT/env/sys/drm/enabled"
+    echo "On" > "$TMP_ROOT/env/sys/drm/dpms"
+    echo "MODE=extend" > "$TMP_ROOT/env/state/config"
     echo "1" > "$TMP_ROOT/env/sys/has_dp"
+    echo "1" > "$TMP_ROOT/env/mock_mcfr"
     echo "suspended" > "$TMP_ROOT/env/sys/usb/devices/usb2/power/runtime_status"
     touch "$TMP_ROOT/env/sys/usb/drivers/hub/2-0:1.0"
     : > "$TMP_ROOT/env/sys/usb/drivers/hub/unbind"
@@ -98,6 +102,13 @@ reset_mock_env() {
     cat > "$TMP_ROOT/env/bin/cmd" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$MOCK_CMD_LOG"
+if [ "${1:-}" = "display" ] && [ "${2:-}" = "get-match-content-frame-rate-pref" ]; then
+    val="1"
+    [ -r "${MOCK_MCFR_FILE:-}" ] && read -r val < "$MOCK_MCFR_FILE" 2>/dev/null || true
+    printf 'Match content frame rate type: %s\n' "$val"
+elif [ "${1:-}" = "display" ] && [ "${2:-}" = "set-match-content-frame-rate-pref" ] && [ -n "${3:-}" ]; then
+    [ -n "${MOCK_MCFR_FILE:-}" ] && printf '%s\n' "$3" > "$MOCK_MCFR_FILE"
+fi
 exit 0
 EOF
     cat > "$TMP_ROOT/env/bin/getprop" <<'EOF'
@@ -109,6 +120,10 @@ EOF
     export DP_STATE_DIR="$TMP_ROOT/env/state"
     export DP_SYS_QUIRKS_FILE="$QUIRKS_CONF"
     export DP_SYS_DRM_STATUS="$TMP_ROOT/env/sys/drm/status"
+    export DP_SYS_DRM_ENABLED="$TMP_ROOT/env/sys/drm/enabled"
+    export DP_SYS_DRM_DPMS="$TMP_ROOT/env/sys/drm/dpms"
+    export DP_EXT_CFG_FILE="$TMP_ROOT/env/state/config"
+    export DP_EXT_STATE_FILE="$TMP_ROOT/env/app_files/state"
     export DP_SYS_TYPEC_PARTNER="$TMP_ROOT/env/sys/typec/port0-partner"
     export DP_SYS_HAS_DP="$TMP_ROOT/env/sys/has_dp"
     export DP_SYS_USB_DEV_DIR="$TMP_ROOT/env/sys/usb/devices"
@@ -116,6 +131,8 @@ EOF
     export DP_DEBUGFS_ROOT="$TMP_ROOT/env/debugfs"
     export EXT_APP_FILES="$TMP_ROOT/env/app_files"
     export MOCK_CMD_LOG="$TMP_ROOT/env/cmd.log"
+    export MOCK_MCFR_FILE="$TMP_ROOT/env/mock_mcfr"
+    unset DP_MOCK_SF_POWER_MODE
     : > "$MOCK_CMD_LOG"
 
     # Zero-delay sleeps for fast deterministic unit execution
@@ -567,6 +584,138 @@ set_mock_dp_debug 0x20a5 810000 2 2 30 24 "2560x1440@120Hz"
 set_mock_dpcd 0210 00; set_mock_dpcd 0211 80
 set_mock_crc 71DC 0000 E3B1 0000 6ED9 0000
 is_sink_black_confirmed 0; assert_rc "Branch 24bpp genuine black screen (R=71DC/0000) STILL caught" "$?" 0
+
+# ===========================================================================
+echo "=== Archetype 11: Smart match-content-frame-rate-pref (mcfr) DP Active-Power Sync ==="
+reset_mock_env
+load_guard
+
+# 11a: DP connected + enabled + dpms=On + MODE=extend -> locks mcfr=0 and saves prev=1
+is_dp_actively_lit; assert_rc "DP connected+enabled+dpms=On is actively lit" "$?" 0
+sync_mcfr_for_dp_power
+assert_eq "DP lit locks mcfr=0" "$(cat "$MOCK_MCFR_FILE")" "0"
+assert_eq "prev_mcfr saved as 1" "$(cat "$DP_STATE_DIR/prev_mcfr")" "1"
+
+# 11b: Steady-state wakeup with unchanged lit state performs ZERO cmd forks
+CMD_CNT_BEFORE=$(wc -l < "$MOCK_CMD_LOG" | tr -d ' ')
+sync_mcfr_for_dp_power
+CMD_CNT_AFTER=$(wc -l < "$MOCK_CMD_LOG" | tr -d ' ')
+assert_eq "Steady-state unchanged lit DP issues 0 extra cmd forks" "$CMD_CNT_AFTER" "$CMD_CNT_BEFORE"
+
+# 11c: DP connected + dpms=Off -> restores mcfr=1 so internal Display 0 can downclock
+echo "Off" > "$DP_SYS_DRM_DPMS"
+is_dp_actively_lit; assert_rc "DP dpms=Off is NOT actively lit" "$?" 1
+sync_mcfr_for_dp_power
+assert_eq "DP dpms=Off restores mcfr=1" "$(cat "$MOCK_MCFR_FILE")" "1"
+
+# 11d: DP transitions back dpms=Off -> On -> re-locks mcfr=0 immediately!
+echo "On" > "$DP_SYS_DRM_DPMS"
+is_dp_actively_lit; assert_rc "DP dpms=On is actively lit again" "$?" 0
+sync_mcfr_for_dp_power
+assert_eq "DP dpms=Off->On re-locks mcfr=0 immediately" "$(cat "$MOCK_MCFR_FILE")" "0"
+
+# 11e: DP connected + enabled=disabled -> restores mcfr=1, then re-enabling re-locks mcfr=0
+echo "disabled" > "$DP_SYS_DRM_ENABLED"
+is_dp_actively_lit; assert_rc "DP enabled=disabled is NOT actively lit" "$?" 1
+sync_mcfr_for_dp_power
+assert_eq "DP enabled=disabled restores mcfr=1" "$(cat "$MOCK_MCFR_FILE")" "1"
+echo "enabled" > "$DP_SYS_DRM_ENABLED"
+sync_mcfr_for_dp_power
+assert_eq "DP enabled=disabled->enabled re-locks mcfr=0" "$(cat "$MOCK_MCFR_FILE")" "0"
+
+# 11f: SM8550 QTI SDM MODE=disabled (sysfs stays connected/enabled/On while DP is disabled!)
+echo "MODE=disabled" > "$DP_EXT_CFG_FILE"
+is_dp_actively_lit; assert_rc "SM8550 MODE=disabled is NOT actively lit even with sysfs On" "$?" 1
+sync_mcfr_for_dp_power
+assert_eq "SM8550 MODE=disabled restores mcfr=1" "$(cat "$MOCK_MCFR_FILE")" "1"
+CMD_CNT_BEFORE=$(wc -l < "$MOCK_CMD_LOG" | tr -d ' ')
+sync_mcfr_for_dp_power
+CMD_CNT_AFTER=$(wc -l < "$MOCK_CMD_LOG" | tr -d ' ')
+assert_eq "Steady-state unchanged MODE=disabled issues 0 extra cmd forks" "$CMD_CNT_AFTER" "$CMD_CNT_BEFORE"
+# Transition back MODE=disabled -> external_only (with stale SF powerMode=Off cached!) -> immediately re-locks mcfr=0
+DP_SF_POWER_MODE="Off"
+echo "MODE=external_only" > "$DP_EXT_CFG_FILE"
+sync_mcfr_for_dp_power
+assert_eq "MODE=disabled->external_only clears stale SF Off and re-locks mcfr=0" "$(cat "$MOCK_MCFR_FILE")" "0"
+
+# 11g: Direct cmd display power-off (SurfaceFlinger powerMode=Off while MODE=extend & sysfs On)
+echo "MODE=extend" > "$DP_EXT_CFG_FILE"
+DP_MOCK_SF_POWER_MODE="Off"
+refresh_dp_sf_power_state
+is_dp_actively_lit; assert_rc "SurfaceFlinger powerMode=Off is NOT actively lit" "$?" 1
+sync_mcfr_for_dp_power
+assert_eq "SurfaceFlinger powerMode=Off restores mcfr=1" "$(cat "$MOCK_MCFR_FILE")" "1"
+DP_MOCK_SF_POWER_MODE="On"
+refresh_dp_sf_power_state
+sync_mcfr_for_dp_power
+assert_eq "SurfaceFlinger powerMode=On re-locks mcfr=0" "$(cat "$MOCK_MCFR_FILE")" "0"
+unset DP_MOCK_SF_POWER_MODE
+
+# 11h: DP disconnected while Type-C dock remains plugged -> restores mcfr=1
+echo "disconnected" > "$DP_SYS_DRM_STATUS"
+is_dp_actively_lit; assert_rc "DP disconnected is NOT actively lit" "$?" 1
+sync_mcfr_for_dp_power
+assert_eq "DP disconnected (dock still plugged) restores mcfr=1" "$(cat "$MOCK_MCFR_FILE")" "1"
+
+# 11i: Preserves user preference prev_mcfr=2 across lit/off transitions
+reset_mock_env
+echo "2" > "$MOCK_MCFR_FILE"
+load_guard
+sync_mcfr_for_dp_power
+assert_eq "DP lit locks mcfr=0 when user prev=2" "$(cat "$MOCK_MCFR_FILE")" "0"
+assert_eq "prev_mcfr persisted as 2" "$(cat "$DP_STATE_DIR/prev_mcfr")" "2"
+echo "Off" > "$DP_SYS_DRM_DPMS"
+sync_mcfr_for_dp_power
+assert_eq "DP dpms=Off restores user prev_mcfr=2" "$(cat "$MOCK_MCFR_FILE")" "2"
+
+# 11j: Gate-4 Regression — MODE=disabled + live SF powerMode=On (ShellDesktopMode re-enabled Display 19!)
+# MUST keep mcfr=0 locked so external 2K@120Hz DP NEVER degrades to 60Hz!
+reset_mock_env
+load_guard
+DP_MOCK_SF_POWER_MODE="On"
+echo "MODE=external_only" > "$DP_EXT_CFG_FILE"
+printf 'mode=external_only\nenabled=1\nstate=ON\nts=100\n' > "$DP_EXT_STATE_FILE"
+reconcile_dp_power_and_mcfr 1
+assert_eq "Initial external_only + SF=On locks mcfr=0" "$(cat "$MOCK_MCFR_FILE")" "0"
+
+echo "MODE=disabled" > "$DP_EXT_CFG_FILE"
+printf 'mode=disabled\nenabled=1\nstate=ON\nts=101\n' > "$DP_EXT_STATE_FILE"
+reconcile_dp_power_and_mcfr 0
+is_dp_actively_lit; assert_rc "MODE=disabled + live SF powerMode=On stays actively lit" "$?" 0
+assert_eq "MODE=disabled + live SF powerMode=On keeps mcfr=0 locked (no 120->60Hz drop)" "$(cat "$MOCK_MCFR_FILE")" "0"
+assert_eq "MCFR_PENDING_SETTLE cleared once state updated" "$MCFR_PENDING_SETTLE" "0"
+
+# 11k: Fallback check — MODE=disabled + empty SF + state file explicitly enabled=1/state=ON keeps mcfr=0
+unset DP_MOCK_SF_POWER_MODE
+DP_SF_POWER_MODE=""
+is_dp_actively_lit; assert_rc "MODE=disabled + empty SF + state=ON stays actively lit" "$?" 0
+printf 'mode=disabled\nenabled=0\nstate=OFF\nts=102\n' > "$DP_EXT_STATE_FILE"
+is_dp_actively_lit; assert_rc "MODE=disabled + empty SF + state=OFF is NOT actively lit" "$?" 1
+
+# 11l: Mid-tick lost-wakeup guard — reconcile_dp_power_and_mcfr 0 before sleep catches config/state change immediately
+reset_mock_env
+load_guard
+DP_MOCK_SF_POWER_MODE="On"
+echo "MODE=extend" > "$DP_EXT_CFG_FILE"
+printf 'mode=extend\nenabled=1\nstate=ON\nts=200\n' > "$DP_EXT_STATE_FILE"
+reconcile_dp_power_and_mcfr 1
+assert_eq "Baseline extend + SF=On locks mcfr=0" "$(cat "$MOCK_MCFR_FILE")" "0"
+# Unchanged steady state -> 0 cmd forks
+CMD_CNT_BEFORE=$(wc -l < "$MOCK_CMD_LOG" | tr -d ' ')
+reconcile_dp_power_and_mcfr 0
+CMD_CNT_AFTER=$(wc -l < "$MOCK_CMD_LOG" | tr -d ' ')
+assert_eq "reconcile_dp_power_and_mcfr 0 unchanged issues 0 extra cmd forks" "$CMD_CNT_AFTER" "$CMD_CNT_BEFORE"
+# Simulate config+state changing to MODE=disabled & SF going Off while a steady-state tick ran
+echo "MODE=disabled" > "$DP_EXT_CFG_FILE"
+printf 'mode=disabled\nenabled=0\nstate=OFF\nts=201\n' > "$DP_EXT_STATE_FILE"
+DP_MOCK_SF_POWER_MODE="Off"
+reconcile_dp_power_and_mcfr 0
+assert_eq "Mid-tick MODE=disabled + SF=Off immediately restores mcfr=1 before sleep" "$(cat "$MOCK_MCFR_FILE")" "1"
+# Simulate MODE=disabled -> external_only while SF is still momentarily Off -> proactively re-locks mcfr=0!
+echo "MODE=external_only" > "$DP_EXT_CFG_FILE"
+reconcile_dp_power_and_mcfr 0
+assert_eq "MODE=disabled->external_only proactively re-locks mcfr=0 before SF On" "$(cat "$MOCK_MCFR_FILE")" "0"
+unset DP_MOCK_SF_POWER_MODE
 
 echo ""
 echo "========================================"

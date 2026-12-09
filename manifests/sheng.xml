@@ -1,17 +1,47 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <manifest>
-  <!-- Local-only prebuilt packages for Xiaomi Pad 6S Pro (sheng) -->
-  <remote name="local" fetch="file://${AOSP_ROOT}" />
+  <!--
+    Local manifest for Xiaomi Pad 6S Pro 12.4 (sheng / SM8550-AB) on LineageOS 23.2 (Android 16).
 
-  <!-- Xiaomi Pad 6S Pro (sheng) device, kernel, vendor, and SM8550 common trees -->
-  <project path="device/xiaomi/sheng" name="Xiaomi-sheng/Android17_device_xiaomi_sheng" remote="github" revision="sheng" />
-  <project path="device/xiaomi/sheng-kernel" name="Xiaomi-sheng/device_xiaomi_sheng-kernel" remote="github" revision="sheng" />
-  <project path="device/xiaomi/sm8550-common" name="LineageOS/android_device_xiaomi_sm8550-common" remote="github" revision="sheng" />
-  <project path="vendor/xiaomi/sheng" name="Xiaomi-sheng/vendor_xiaomi_sheng" remote="github" revision="sheng" />
-  <project path="vendor/xiaomi/sm8550-common" name="TheMuppets/proprietary_vendor_xiaomi_sm8550-common" remote="github" revision="lineage-23.2" />
-  <project path="hardware/xiaomi" name="LineageOS/android_hardware_xiaomi" remote="github" revision="lineage-23.2" />
+    Installation:
+      cp manifests/sheng.xml <AOSP_ROOT>/.repo/local_manifests/sheng.xml
+      cd <AOSP_ROOT> && repo sync -c -j$(nproc)
 
-  <!-- Local-only Pad prebuilt apps -->
-  <project path="packages/apps/MIUISuperMarket" name="packages/apps/MIUISuperMarket" remote="local" revision="sheng" />
-  <project path="packages/apps/TouchService" name="packages/apps/TouchService" remote="local" revision="sheng" />
+    Notes:
+      1. device/xiaomi/sheng is NOT fetched via repo; it is provided directly by THIS
+         repository and installed (together with all 14 patch series under patches/*,
+         including LineageOS 23.2 compatibility patches for device/xiaomi/sheng-kernel
+         and vendor/xiaomi/sheng) by running:
+           ./tools/apply-to-aosp.sh <AOSP_ROOT>
+      2. Optional vendor/gapps (e.g. MindTheGapps 16.0) and optional local Xiaomi apps
+         (packages/apps/MIUISuperMarket, packages/apps/TouchService) are auto-detected
+         by lineage_sheng.mk and device.mk when present, and safely skipped when absent
+         so vanilla LineageOS builds work cleanly out of the box.
+  -->
+
+  <!-- SM8550 common device tree & LineageOS Xiaomi hardware HALs -->
+  <project path="device/xiaomi/sm8550-common"
+           name="LineageOS/android_device_xiaomi_sm8550-common"
+           remote="github"
+           revision="lineage-23.2" />
+  <project path="hardware/xiaomi"
+           name="LineageOS/android_hardware_xiaomi"
+           remote="github"
+           revision="lineage-23.2" />
+
+  <!-- Proprietary SM8550 common blobs -->
+  <project path="vendor/xiaomi/sm8550-common"
+           name="TheMuppets/proprietary_vendor_xiaomi_sm8550-common"
+           remote="github"
+           revision="lineage-23.2" />
+
+  <!-- Xiaomi Pad 6S Pro (sheng) prebuilt GKI 5.15 kernel & device proprietary blobs -->
+  <project path="device/xiaomi/sheng-kernel"
+           name="Xiaomi-sheng/device_xiaomi_sheng-kernel"
+           remote="github"
+           revision="lineage-21" />
+  <project path="vendor/xiaomi/sheng"
+           name="Xiaomi-sheng/vendor_xiaomi_sheng"
+           remote="github"
+           revision="lineage-21" />
 </manifest>

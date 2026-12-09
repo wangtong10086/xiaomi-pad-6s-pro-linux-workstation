@@ -3,7 +3,7 @@ DESTDIR ?=
 
 CC ?= gcc
 CFLAGS := -O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -I$(BUILD_DIR)
-LDFLAGS := -shared -Wl,-soname,libVkLayer_sheng_drm.so -lpthread -lwayland-client
+LDFLAGS := -shared -Wl,-soname,libVkLayer_sheng_drm.so -lpthread -lwayland-client -ldl
 SYNC_FIX_LDFLAGS := -shared -Wl,-soname,libShengDrmSyncFix.so -ldl
 
 DMABUF_XML := /usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml

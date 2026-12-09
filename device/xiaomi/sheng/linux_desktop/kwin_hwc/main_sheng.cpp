@@ -13,6 +13,7 @@
 #include "utils/realtime.h"
 #include "wayland/display.h"
 #include "wayland_server.h"
+#include "window.h"
 #include "workspace.h"
 
 #if KWIN_BUILD_X11
@@ -38,6 +39,7 @@
 #include <QJsonValue>
 #include <QProcess>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QtPlugin>
 
 #include <algorithm>
@@ -219,6 +221,7 @@ protected:
         auto compositor = KWin::WaylandCompositor::create();
         compositor->createRenderer();
         createWorkspace();
+        installShowingDesktopGuard();
         createColorManager();
         createPlugins();
 
@@ -249,6 +252,41 @@ protected:
     }
 
 private:
+    void installShowingDesktopGuard()
+    {
+        KWin::Workspace *ws = KWin::workspace();
+        if (!ws) {
+            return;
+        }
+        auto exitShowingDesktopIfNoDesktopWindow = [ws]() {
+            if (!ws->showingDesktop()) {
+                return;
+            }
+            bool hasVisibleDesktop = false;
+            const auto windows = ws->windows();
+            for (KWin::Window *w : windows) {
+                if (w && !w->isDeleted() && w->isDesktop() && !w->isHidden()) {
+                    hasVisibleDesktop = true;
+                    break;
+                }
+            }
+            if (!hasVisibleDesktop) {
+                qWarning("ShengHwc: auto-exiting showingDesktop (no visible desktop window)");
+                ws->setShowingDesktop(false, /*animated=*/false);
+            }
+        };
+        connect(ws, &KWin::Workspace::windowRemoved, this, [ws, exitShowingDesktopIfNoDesktopWindow](KWin::Window *w) {
+            if (w && w->isDesktop() && ws->showingDesktop()) {
+                QTimer::singleShot(0, ws, exitShowingDesktopIfNoDesktopWindow);
+            }
+        });
+        connect(ws, &KWin::Workspace::showingDesktopChanged, this, [ws, exitShowingDesktopIfNoDesktopWindow](bool showing, bool) {
+            if (showing) {
+                QTimer::singleShot(0, ws, exitShowingDesktopIfNoDesktopWindow);
+            }
+        });
+    }
+
     void refreshSettings(const KConfigGroup &group, const QByteArrayList &names)
     {
         if (group.name() == "Wayland" && names.contains("InputMethod")) {

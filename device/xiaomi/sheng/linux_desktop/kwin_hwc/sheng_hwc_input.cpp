@@ -297,6 +297,7 @@ void ShengHwcInputBackend::onInputMuxReadable()
     }
 
     if (dispatchedAny && m_backend) {
+        m_backend->notifyUserActivity();
         const uint64_t nowUs = steadyNowUs();
         if (nowUs >= m_lastInputBoostPingUs + 100'000ULL) {
             m_lastInputBoostPingUs = nowUs;
@@ -624,6 +625,9 @@ void ShengHwcInputBackend::dispatchInputPacket(const ShwcInputPacket &pkt, bool 
 
 void ShengHwcInputBackend::handleTouchEvent(const ShwcTouchEvent &ev, KWin::Output *output)
 {
+    if (m_backend) {
+        m_backend->notifyUserActivity();
+    }
     const auto ts = resolveTimeUs(ev.time_ns / 1000ULL);
     switch (ev.action) {
     case SHWC_TOUCH_DOWN:
@@ -678,6 +682,9 @@ void ShengHwcInputBackend::releaseAllUnlockedInputs()
 
 void ShengHwcInputBackend::handleUnlockedKeyMouse(const ShwcUnlockedKeyMouse &ev, KWin::Output *output)
 {
+    if (m_backend) {
+        m_backend->notifyUserActivity();
+    }
     const auto ts = resolveTimeUs(0);
     switch (ev.kind) {
     case SHWC_UNLOCKED_KEY: {
@@ -788,6 +795,9 @@ void ShengHwcInputBackend::commitText(const QString &text)
 {
     if (text.isEmpty()) {
         return;
+    }
+    if (m_backend) {
+        m_backend->notifyUserActivity();
     }
 
     if (KWin::waylandServer() && KWin::waylandServer()->seat()) {

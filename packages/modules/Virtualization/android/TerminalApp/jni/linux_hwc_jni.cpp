@@ -102,13 +102,27 @@ constexpr uint32_t kMaxDirectPlanes = 4;
 constexpr uint32_t kPlaneFlagOpaque = 1u << 0;
 constexpr uint32_t kPlaneFlagReuseBuf = 1u << 1;
 
-constexpr uint64_t kVsyncIdlePauseNs = 300000000ULL;         // 300ms (still >7 frames slack at 24fps)
-constexpr uint64_t kFrameRateVoteDropNs = 1000000000ULL;     // 1000ms static idle -> drop to 0Hz vote (SF -> 30Hz)
+constexpr uint64_t kVsyncIdlePauseNs = 300000000ULL;         // 300ms static idle -> pause Choreo/timerfd (0 wakes/s)
+constexpr uint64_t kFrameRateVoteDropNs = 800000000ULL;      // 800ms static idle -> drop to 0Hz vote (SF -> 30Hz)
 constexpr uint64_t kInputHighHzHoldNs = 1500000000ULL;       // 1500ms input quiet -> automatic 60Hz step-down
+constexpr uint64_t kIdleLow30HoldNs = 2000000000ULL;         // 2000ms input quiet before allowing 30Hz idle tier
+constexpr uint64_t kPresentWindowNs = 350000000ULL;          // 350ms frame-cadence observation window
+constexpr uint64_t kLow30EnterQuietNs = 1000000000ULL;       // 1000ms sustained <=23 FPS before 60Hz -> 30Hz step-down
 constexpr float kAdaptiveLowFps = 60.0f;
+constexpr float kAdaptiveIdleFps = 30.0f;
+constexpr float kLow30EnterMaxFps = 23.0f;                   // Matches KWin 15-20Hz idle web pacing (keeps 24/30fps video at 60Hz)
+constexpr float kLow30ExitMinFps = 26.5f;                    // Anti-trap: 60fps video starting at 30Hz VSync exits in <=350ms
 constexpr uint64_t kAdaptiveLowPeriodNs = 16666667ULL;       // 60.00 Hz period
+constexpr uint64_t kAdaptiveIdlePeriodNs = 33333333ULL;      // 30.00 Hz period
 constexpr uint64_t kAdaptiveLowGateMinNs = 14500000ULL;      // 60Hz defense-in-depth VSync gate (passes 60Hz 1:1)
+constexpr uint64_t kChoreoSwPaceMarginNs = 2000000ULL;       // Avoid spinning Choreographer when hw VSync is >2ms faster than target
 constexpr uint64_t kPerfBurstPingIntervalNs = 300000000ULL;  // <=3.3Hz fire-and-forget burst ping
+
+enum class AdaptiveTier : uint8_t {
+    Peak = 0,
+    Low60 = 1,
+    Low30 = 2,
+};
 constexpr size_t kBufferReleasePoolSize = 32;
 constexpr size_t kMaxDirectBufs = 32;
 constexpr size_t kMaxDirectTemplates = 12;
@@ -1106,7 +1120,7 @@ public:
         const uint64_t start_now = MonotonicNowNs();
         last_activity_ns_.store(start_now, std::memory_order_release);
         last_input_ns_.store(start_now, std::memory_order_release);
-        adaptive_low_fps_.store(false, std::memory_order_release);
+        ResetAdaptiveState();
         choreo_thread_ = std::thread([self = shared_from_this()]() { self->ChoreographerLoop(); });
         display_thread_ = std::thread([self = shared_from_this()]() { self->DisplayLoop(); });
         input_thread_ = std::thread([self = shared_from_this()]() { self->InputMuxLoop(); });
@@ -1171,7 +1185,7 @@ public:
         }
         allow_fps_vote_.store(next.allow_fps_vote, std::memory_order_release);
         target_refresh_mhz_.store(next.refresh_mhz, std::memory_order_release);
-        adaptive_low_fps_.store(false, std::memory_order_release);
+        ResetAdaptiveState();
         last_input_ns_.store(MonotonicNowNs(), std::memory_order_release);
         ext_vsync_resched_.store(false, std::memory_order_release);
         ext_latch_time_ns_.store(0, std::memory_order_release);
@@ -1341,17 +1355,19 @@ public:
         WakeVsync();
     }
 
+    static int8_t GetVoteCompat(float frame_rate) {
+        return (frame_rate > 0.0f && frame_rate <= kAdaptiveLowFps + 1.0f)
+                       ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                       : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
+    }
+
     void ApplySurfaceFrameRateVote(const std::shared_ptr<SurfaceControlHolder>& holder,
                                    float frame_rate) {
         if (!holder || !holder->sc) {
             return;
         }
-        const int8_t compat =
-                (frame_rate > 0.0f && frame_rate <= kAdaptiveLowFps + 1.0f)
-                        ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-                        : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
         ASurfaceTransaction* tx = ASurfaceTransaction_create();
-        ASurfaceTransaction_setFrameRate(tx, holder->sc, frame_rate, compat);
+        ASurfaceTransaction_setFrameRate(tx, holder->sc, frame_rate, GetVoteCompat(frame_rate));
         ASurfaceTransaction_apply(tx);
         ASurfaceTransaction_delete(tx);
     }
@@ -1359,7 +1375,7 @@ public:
     void SetVisible(bool visible) {
         visible_.store(visible, std::memory_order_release);
         if (visible) {
-            adaptive_low_fps_.store(false, std::memory_order_release);
+            ResetAdaptiveState();
             last_input_ns_.store(MonotonicNowNs(), std::memory_order_release);
         }
         std::shared_ptr<SurfaceControlHolder> holder;
@@ -1512,10 +1528,16 @@ public:
         const uint64_t now = MonotonicNowNs();
         last_input_ns_.store(now, std::memory_order_release);
         last_activity_ns_.store(now, std::memory_order_release);
-        const bool was_low = adaptive_low_fps_.exchange(false, std::memory_order_acq_rel);
+        const AdaptiveTier prev_tier = static_cast<AdaptiveTier>(
+                adaptive_tier_.exchange(static_cast<uint8_t>(AdaptiveTier::Peak),
+                                        std::memory_order_acq_rel));
+        low_rate_since_ns_.store(0, std::memory_order_release);
+        measured_present_fps_x10_.store(0, std::memory_order_release);
+        present_reset_gen_.fetch_add(1, std::memory_order_acq_rel);
+        const bool was_throttled = (prev_tier != AdaptiveTier::Peak);
         const bool is_internal = allow_fps_vote_.load(std::memory_order_acquire);
         bool need_wake = wake_looper && !IsVsyncArmed();
-        if (was_low) {
+        if (was_throttled) {
             const uint64_t peak_period = GetPeakPeriodNs();
             if (vsync_shm_) {
                 const uint64_t hw_period = hw_vsync_period_ns_.load(std::memory_order_acquire);
@@ -1527,6 +1549,10 @@ public:
             }
             if (is_internal) {
                 EnsureFrameRateVote();
+                // Wake looper immediately so if HwcChoreo was on timerfd while Display 0 was at
+                // 60/30/144Hz, it disarms timerfd and snaps back to 1:1 hardware AChoreographer.
+                ext_vsync_resched_.store(true, std::memory_order_release);
+                need_wake = true;
             } else {
                 // External DP stays locked at physical 120Hz; snap software timerfd back to 120Hz
                 // within 1 frame.
@@ -1598,7 +1624,7 @@ public:
         // Refresh full input activity on DOWN (0), UP (2), CANCEL (3), or FRAME (4),
         // and keep last_input_ns_ fresh on MOVE (1) so continuous drags stay at 144Hz.
         const uint64_t now = MonotonicNowNs();
-        if (action != 1u || adaptive_low_fps_.load(std::memory_order_acquire)) {
+        if (action != 1u || IsAdaptiveThrottled()) {
             MarkInputActivity(true);
         } else {
             last_input_ns_.store(now, std::memory_order_release);
@@ -1638,6 +1664,59 @@ public:
     }
 
 private:
+    AdaptiveTier GetAdaptiveTier() const {
+        return static_cast<AdaptiveTier>(adaptive_tier_.load(std::memory_order_acquire));
+    }
+
+    bool IsAdaptiveThrottled() const { return GetAdaptiveTier() != AdaptiveTier::Peak; }
+
+    void ResetAdaptiveState() {
+        adaptive_tier_.store(static_cast<uint8_t>(AdaptiveTier::Peak), std::memory_order_release);
+        low_rate_since_ns_.store(0, std::memory_order_release);
+        measured_present_fps_x10_.store(0, std::memory_order_release);
+        last_present_ns_.store(0, std::memory_order_release);
+        present_reset_gen_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void NotePresentSubmission(uint64_t now) {
+        const uint64_t reset_gen = present_reset_gen_.load(std::memory_order_acquire);
+        const uint64_t prev_present = last_present_ns_.exchange(now, std::memory_order_acq_rel);
+        const bool gap_reset = (prev_present == 0) || (now > prev_present && (now - prev_present) >= 500000000ULL);
+        if (reset_gen != display_present_reset_gen_ || display_present_window_start_ns_ == 0 ||
+            gap_reset) {
+            display_present_reset_gen_ = reset_gen;
+            display_present_window_start_ns_ = now;
+            display_present_window_frames_ = 1;
+            low_rate_since_ns_.store(0, std::memory_order_release);
+            return;
+        }
+        display_present_window_frames_++;
+        if (now <= display_present_window_start_ns_) {
+            return;
+        }
+        const uint64_t elapsed_ns = now - display_present_window_start_ns_;
+        if (elapsed_ns < kPresentWindowNs) {
+            return;
+        }
+        // Exclude the first boundary frame so interval count matches elapsed time accurately.
+        const uint32_t intervals =
+                display_present_window_frames_ > 1 ? (display_present_window_frames_ - 1) : 1;
+        const double fps =
+                (static_cast<double>(intervals) * 1000000000.0) / static_cast<double>(elapsed_ns);
+        const uint32_t fps_x10 = static_cast<uint32_t>(std::lround(std::clamp(fps, 0.0, 240.0) * 10.0));
+        measured_present_fps_x10_.store(fps_x10, std::memory_order_release);
+        display_present_window_start_ns_ = now;
+        display_present_window_frames_ = 1;
+
+        if (fps <= static_cast<double>(kLow30EnterMaxFps) && fps >= 0.5) {
+            uint64_t expected = 0;
+            low_rate_since_ns_.compare_exchange_strong(expected, now, std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed);
+        } else {
+            low_rate_since_ns_.store(0, std::memory_order_release);
+        }
+    }
+
     float GetPeakVoteFps() const {
         if (!allow_fps_vote_.load(std::memory_order_acquire)) {
             return 0.0f;
@@ -1651,8 +1730,11 @@ private:
         if (peak <= 0.0f) {
             return 0.0f;
         }
-        if (peak > kAdaptiveLowFps + 5.0f &&
-            adaptive_low_fps_.load(std::memory_order_acquire)) {
+        const AdaptiveTier tier = GetAdaptiveTier();
+        if (tier == AdaptiveTier::Low30) {
+            return kAdaptiveIdleFps;
+        }
+        if (tier == AdaptiveTier::Low60 && peak > kAdaptiveLowFps + 5.0f) {
             return kAdaptiveLowFps;
         }
         return peak;
@@ -1663,46 +1745,123 @@ private:
         return (mhz >= 24000u && mhz <= 240000u) ? (1000000000000ULL / mhz) : kDefaultPeriodNs;
     }
 
-    uint64_t GetEffectiveExtPeriodNs() const {
+    uint64_t GetDesiredPacePeriodNs() const {
         const uint32_t mhz = target_refresh_mhz_.load(std::memory_order_acquire);
         const uint64_t peak_period = GetPeakPeriodNs();
-        if (mhz > 65000u && adaptive_low_fps_.load(std::memory_order_acquire)) {
-            // Exact 1:2 integer division on 120Hz DP monitors avoids any pulldown judder while
-            // keeping the physical DP link completely untouched at 120Hz.
-            if (mhz >= 115000u && mhz <= 125000u) {
-                return peak_period * 2ULL;
+        const AdaptiveTier tier = GetAdaptiveTier();
+        if (!allow_fps_vote_.load(std::memory_order_acquire)) {
+            // Exact integer division on external DP (1:2 = 60Hz, 1:4 = 30Hz on 120Hz) avoids
+            // pulldown judder while keeping the physical DP link completely untouched.
+            if (tier == AdaptiveTier::Low30) {
+                if (mhz >= 115000u && mhz <= 125000u) {
+                    return peak_period * 4ULL;
+                }
+                if (mhz >= 55000u && mhz <= 65000u) {
+                    return peak_period * 2ULL;
+                }
+                return kAdaptiveIdlePeriodNs;
             }
+            if (tier == AdaptiveTier::Low60 && mhz > 65000u) {
+                if (mhz >= 115000u && mhz <= 125000u) {
+                    return peak_period * 2ULL;
+                }
+                return kAdaptiveLowPeriodNs;
+            }
+            return peak_period;
+        }
+        if (tier == AdaptiveTier::Low30) {
+            return kAdaptiveIdlePeriodNs;
+        }
+        if (tier == AdaptiveTier::Low60 && mhz > 65000u) {
             return kAdaptiveLowPeriodNs;
         }
         return peak_period;
     }
 
+    bool ShouldUseDirectChoreographer() const {
+        if (!allow_fps_vote_.load(std::memory_order_acquire) || !choreographer_) {
+            return false;
+        }
+        if (ext_vsync_timerfd_ < 0) {
+            return true;
+        }
+        const uint64_t hw_period = hw_vsync_period_ns_.load(std::memory_order_acquire);
+        const uint64_t target_period = GetDesiredPacePeriodNs();
+        // Never spin AChoreographer at 144Hz/120Hz when target pacing is 60Hz/30Hz (e.g. while
+        // SF switches modes or when mcfr=0 in extend mode). Use timerfd until OnRefreshRateChanged
+        // confirms Display 0 hardware VSync matches target_period.
+        if (hw_period > 0 && hw_period + kChoreoSwPaceMarginNs < target_period) {
+            return false;
+        }
+        return true;
+    }
+
     void UpdateAdaptiveInputState(uint64_t now) {
         const uint32_t peak_mhz = target_refresh_mhz_.load(std::memory_order_acquire);
-        if (peak_mhz <= 65000u) {
-            adaptive_low_fps_.store(false, std::memory_order_release);
-            return;
-        }
         const uint64_t last_in = last_input_ns_.load(std::memory_order_acquire);
-        const bool input_quiet =
-                (last_in == 0) || (now > last_in && (now - last_in) >= kInputHighHzHoldNs);
-        if (!input_quiet) {
+        const uint64_t input_quiet_ns =
+                (last_in == 0 || now <= last_in) ? (last_in == 0 ? kIdleLow30HoldNs : 0ULL)
+                                                 : (now - last_in);
+        const AdaptiveTier cur_tier = GetAdaptiveTier();
+        AdaptiveTier target_tier = cur_tier;
+
+        if (input_quiet_ns < kInputHighHzHoldNs) {
+            target_tier = AdaptiveTier::Peak;
+        } else {
+            const uint32_t fps_x10 = measured_present_fps_x10_.load(std::memory_order_acquire);
+            const uint64_t low_since = low_rate_since_ns_.load(std::memory_order_acquire);
+            const uint64_t last_pres = last_present_ns_.load(std::memory_order_acquire);
+            const bool recent_presents =
+                    (last_pres > 0) && (now >= last_pres) && ((now - last_pres) < kFrameRateVoteDropNs);
+            const bool sustained_low_rate =
+                    recent_presents && (input_quiet_ns >= kIdleLow30HoldNs) && (low_since > 0) &&
+                    (now >= low_since) && ((now - low_since) >= kLow30EnterQuietNs);
+            const AdaptiveTier base_quiet_tier =
+                    (peak_mhz > 65000u) ? AdaptiveTier::Low60 : AdaptiveTier::Peak;
+
+            if (cur_tier == AdaptiveTier::Low30) {
+                if (fps_x10 >= static_cast<uint32_t>(kLow30ExitMinFps * 10.0f)) {
+                    target_tier = base_quiet_tier;
+                } else {
+                    target_tier = AdaptiveTier::Low30;
+                }
+            } else if (sustained_low_rate) {
+                target_tier = AdaptiveTier::Low30;
+            } else {
+                target_tier = base_quiet_tier;
+            }
+        }
+
+        if (target_tier == cur_tier) {
             return;
         }
-        if (!adaptive_low_fps_.exchange(true, std::memory_order_acq_rel)) {
-            const bool is_internal = allow_fps_vote_.load(std::memory_order_acquire);
-            if (vsync_shm_) {
-                vsync_shm_->period_ns.store(
-                        is_internal ? kAdaptiveLowPeriodNs : GetEffectiveExtPeriodNs(),
-                        std::memory_order_release);
-            }
-            ALOGI("Adaptive refresh -> %.0fHz (input quiet >=1.5s, mode=%s, peak=%.0fHz)",
-                  kAdaptiveLowFps, is_internal ? "internal-sf" : "external-sw-pace",
-                  static_cast<double>(peak_mhz) / 1000.0);
-            if (is_internal && !fps_vote_dropped_.load(std::memory_order_acquire)) {
-                EnsureFrameRateVote();
-            }
+        uint8_t expected = static_cast<uint8_t>(cur_tier);
+        if (!adaptive_tier_.compare_exchange_strong(expected, static_cast<uint8_t>(target_tier),
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_relaxed)) {
+            return;
         }
+
+        const bool is_internal = allow_fps_vote_.load(std::memory_order_acquire);
+        const uint64_t paced_period = GetDesiredPacePeriodNs();
+        if (vsync_shm_) {
+            vsync_shm_->period_ns.store(paced_period, std::memory_order_release);
+        }
+        const float target_hz =
+                (paced_period > 0) ? (1000000000.0f / static_cast<float>(paced_period)) : 60.0f;
+        ALOGI("Adaptive refresh -> %.0fHz (tier=%u->%u, submit=%.1ffps, mode=%s, peak=%.0fHz)",
+              target_hz, static_cast<unsigned>(cur_tier), static_cast<unsigned>(target_tier),
+              static_cast<double>(measured_present_fps_x10_.load(std::memory_order_acquire)) / 10.0,
+              is_internal ? "internal-sf" : "external-sw-pace",
+              static_cast<double>(peak_mhz) / 1000.0);
+        if (is_internal && !fps_vote_dropped_.load(std::memory_order_acquire)) {
+            EnsureFrameRateVote();
+        }
+        if (static_cast<uint8_t>(target_tier) < static_cast<uint8_t>(cur_tier)) {
+            // Speeding up (e.g. Low30 -> Low60 on 60fps video start): pull timerfd deadline in.
+            ext_vsync_resched_.store(true, std::memory_order_release);
+        }
+        WakeLooper();
     }
 
     std::shared_ptr<Swapchain> AllocateSwapchain(const DisplayConfig& cfg) {
@@ -2459,8 +2618,8 @@ private:
                                       int32_t dmg_x, int32_t dmg_y, int32_t dmg_w, int32_t dmg_h,
                                       int render_fence_fd) {
         const uint64_t now = MonotonicNowNs();
+        NotePresentSubmission(now);
         OnActivityWake(false);
-        UpdateAdaptiveInputState(now);
 
         if (is_direct && direct_buf && direct_buf->staging_upload) {
             RefreshStagingDirectBuf(*direct_buf);
@@ -2595,11 +2754,8 @@ private:
         }
 
         if (need_vote) {
-            const int8_t compat =
-                    (desired_vote_fps > 0.0f && desired_vote_fps <= kAdaptiveLowFps + 1.0f)
-                            ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-                            : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
-            ASurfaceTransaction_setFrameRate(tx, holder->sc, desired_vote_fps, compat);
+            ASurfaceTransaction_setFrameRate(tx, holder->sc, desired_vote_fps,
+                                             GetVoteCompat(desired_vote_fps));
         }
 
         // On external follower displays, sparsely sample SurfaceFlinger's latch timestamp via
@@ -2685,8 +2841,8 @@ private:
         }
 
         const uint64_t now = MonotonicNowNs();
+        NotePresentSubmission(now);
         OnActivityWake(false);
-        UpdateAdaptiveInputState(now);
 
         std::shared_ptr<SurfaceControlHolder> holder;
         int32_t dst_w = static_cast<int32_t>(session_sc->width);
@@ -2889,11 +3045,8 @@ private:
         }
 
         if (need_vote) {
-            const int8_t compat =
-                    (desired_vote_fps > 0.0f && desired_vote_fps <= kAdaptiveLowFps + 1.0f)
-                            ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-                            : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
-            ASurfaceTransaction_setFrameRate(tx, holder->sc, desired_vote_fps, compat);
+            ASurfaceTransaction_setFrameRate(tx, holder->sc, desired_vote_fps,
+                                             GetVoteCompat(desired_vote_fps));
         }
 
         if (!allow_fps_vote_.load(std::memory_order_acquire)) {
@@ -3174,7 +3327,7 @@ private:
             }
             std::shared_ptr<Swapchain> session_sc = active_swapchain_;
             if (vsync_shm_ && !cfg.allow_fps_vote && cfg.refresh_mhz > 0) {
-                vsync_shm_->period_ns.store(GetEffectiveExtPeriodNs(), std::memory_order_release);
+                vsync_shm_->period_ns.store(GetDesiredPacePeriodNs(), std::memory_order_release);
             }
 
             int fd = ConnectUnixSocket(display_sock_path_);
@@ -3504,12 +3657,14 @@ private:
         if (self && self->vsync_shm_ && vsync_period_ns > 0 &&
             self->allow_fps_vote_.load(std::memory_order_acquire)) {
             const uint64_t hw_period = static_cast<uint64_t>(vsync_period_ns);
-            self->hw_vsync_period_ns_.store(hw_period, std::memory_order_release);
+            const uint64_t prev_hw =
+                    self->hw_vsync_period_ns_.exchange(hw_period, std::memory_order_acq_rel);
             const uint64_t eff_period =
-                    self->adaptive_low_fps_.load(std::memory_order_acquire)
-                            ? std::max<uint64_t>(hw_period, kAdaptiveLowPeriodNs)
-                            : hw_period;
+                    std::max<uint64_t>(hw_period, self->GetDesiredPacePeriodNs());
             self->vsync_shm_->period_ns.store(eff_period, std::memory_order_release);
+            if (prev_hw != hw_period) {
+                self->WakeLooper();
+            }
         }
     }
 
@@ -3549,18 +3704,21 @@ private:
                 (vsync_shm_ && vsync_shm_->display_visible.load(std::memory_order_acquire) != 0);
         if (vis) {
             UpdateAdaptiveInputState(now);
-            const bool low_fps = adaptive_low_fps_.load(std::memory_order_acquire);
+            const uint64_t target_period = GetDesiredPacePeriodNs();
+            const bool throttled = IsAdaptiveThrottled();
             bool emit = true;
-            if (low_fps) {
+            if (throttled) {
                 if (vsync_shm_) {
                     const uint64_t cur_p = vsync_shm_->period_ns.load(std::memory_order_acquire);
-                    if (cur_p < kAdaptiveLowPeriodNs) {
-                        vsync_shm_->period_ns.store(kAdaptiveLowPeriodNs,
-                                                    std::memory_order_release);
+                    if (cur_p < target_period) {
+                        vsync_shm_->period_ns.store(target_period, std::memory_order_release);
                     }
                 }
+                const uint64_t gate_min =
+                        (target_period > 2500000ULL) ? (target_period - 2500000ULL)
+                                                     : kAdaptiveLowGateMinNs;
                 const uint64_t last_v = last_vsync_ns_.load(std::memory_order_acquire);
-                if (last_v > 0 && ts > last_v && (ts - last_v) < kAdaptiveLowGateMinNs) {
+                if (last_v > 0 && ts > last_v && (ts - last_v) < gate_min) {
                     emit = false;
                 }
             }
@@ -3572,10 +3730,30 @@ private:
         const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
         const uint64_t idle_ns = (now > last_act) ? (now - last_act) : 0ULL;
         if (vis && display_connected_.load(std::memory_order_acquire) &&
-            allow_fps_vote_.load(std::memory_order_acquire) && idle_ns <= kVsyncIdlePauseNs &&
-            choreographer_) {
-            AChoreographer_postVsyncCallback(choreographer_, &HwcClient::OnChoreographerVsync,
-                                             this);
+            idle_ns <= kVsyncIdlePauseNs) {
+            if (ShouldUseDirectChoreographer()) {
+                AChoreographer_postVsyncCallback(choreographer_, &HwcClient::OnChoreographerVsync,
+                                                 this);
+            } else {
+                // Hardware Display 0 VSync is faster than target pacing (e.g. 144Hz while target
+                // is 60Hz/30Hz): stop requesting AChoreographer callbacks immediately and hand off
+                // to our software timerfd so neither HwcChoreo nor SF EventThread spins at 144Hz.
+                choreo_armed_.store(false, std::memory_order_release);
+                if (ext_vsync_timerfd_ >= 0 && !ext_timer_armed_.exchange(true)) {
+                    const uint64_t paced_period = GetDesiredPacePeriodNs();
+                    if (vsync_shm_) {
+                        vsync_shm_->period_ns.store(paced_period, std::memory_order_release);
+                    }
+                    const uint64_t last_v = last_vsync_ns_.load(std::memory_order_acquire);
+                    if (last_v > 0 && last_v + paced_period > now + 500000ULL &&
+                        last_v + paced_period <= now + paced_period + 500000ULL) {
+                        next_ext_vsync_ns_ = last_v + paced_period;
+                    } else {
+                        next_ext_vsync_ns_ = ComputeNextExtVsyncNs(now, paced_period, GetPeakPeriodNs());
+                    }
+                    ArmExtVsyncTimerAbs(next_ext_vsync_ns_);
+                }
+            }
         } else {
             choreo_armed_.store(false, std::memory_order_release);
         }
@@ -3610,22 +3788,26 @@ private:
             }
         }
         // Gentle PLL phase-lock to SurfaceFlinger's real external-display physical VSync latch:
-        // align modulo hw_period_ns so 60Hz ticks stay locked 1:2 to 120Hz DP with zero drift
-        // or pulldown judder, waking KWin ~45% of a physical frame period before SF latch.
-        const uint64_t latch_ns = ext_latch_time_ns_.load(std::memory_order_acquire);
-        const uint64_t lock_period = (hw_period_ns >= 4000000ULL) ? hw_period_ns : paced_period_ns;
-        if (latch_ns > 0 && now > latch_ns && (now - latch_ns) < 2000000000ULL) {
-            const uint64_t lead_ns = (lock_period * 45ULL) / 100ULL;
-            const uint64_t phase_origin = (latch_ns > lead_ns) ? (latch_ns - lead_ns) : latch_ns;
-            if (next > phase_origin) {
-                int64_t diff = static_cast<int64_t>((next - phase_origin) % lock_period);
-                if (diff > static_cast<int64_t>(lock_period / 2ULL)) {
-                    diff -= static_cast<int64_t>(lock_period);
-                }
-                const int64_t adjust = std::clamp<int64_t>(-diff / 6, -250000LL, 250000LL);
-                next = static_cast<uint64_t>(static_cast<int64_t>(next) + adjust);
-                if (next <= now + 500000ULL) {
-                    next += paced_period_ns;
+        // align modulo hw_period_ns so 60Hz/30Hz ticks stay locked 1:2 / 1:4 to 120Hz DP with
+        // zero drift or pulldown judder, waking KWin ~45% of a physical frame period before latch.
+        if (!allow_fps_vote_.load(std::memory_order_acquire)) {
+            const uint64_t latch_ns = ext_latch_time_ns_.load(std::memory_order_acquire);
+            const uint64_t lock_period =
+                    (hw_period_ns >= 4000000ULL) ? hw_period_ns : paced_period_ns;
+            if (latch_ns > 0 && now > latch_ns && (now - latch_ns) < 2000000000ULL) {
+                const uint64_t lead_ns = (lock_period * 45ULL) / 100ULL;
+                const uint64_t phase_origin =
+                        (latch_ns > lead_ns) ? (latch_ns - lead_ns) : latch_ns;
+                if (next > phase_origin) {
+                    int64_t diff = static_cast<int64_t>((next - phase_origin) % lock_period);
+                    if (diff > static_cast<int64_t>(lock_period / 2ULL)) {
+                        diff -= static_cast<int64_t>(lock_period);
+                    }
+                    const int64_t adjust = std::clamp<int64_t>(-diff / 6, -250000LL, 250000LL);
+                    next = static_cast<uint64_t>(static_cast<int64_t>(next) + adjust);
+                    if (next <= now + 500000ULL) {
+                        next += paced_period_ns;
+                    }
                 }
             }
         }
@@ -3650,14 +3832,22 @@ private:
         const uint64_t last_act = last_activity_ns_.load(std::memory_order_acquire);
         const uint64_t idle_ns = (now > last_act) ? (now - last_act) : 0ULL;
         if (!running_.load(std::memory_order_acquire) || !vis ||
-            !display_connected_.load(std::memory_order_acquire) ||
-            allow_fps_vote_.load(std::memory_order_acquire) || idle_ns > kVsyncIdlePauseNs) {
+            !display_connected_.load(std::memory_order_acquire) || idle_ns > kVsyncIdlePauseNs) {
             DisarmExtVsyncTimer();
             return;
         }
         UpdateAdaptiveInputState(now);
+        if (ShouldUseDirectChoreographer()) {
+            DisarmExtVsyncTimer();
+            EmitVsyncTick(now);
+            if (choreographer_ && !choreo_armed_.exchange(true)) {
+                AChoreographer_postVsyncCallback(choreographer_, &HwcClient::OnChoreographerVsync,
+                                                 this);
+            }
+            return;
+        }
         const uint64_t hw_period = GetPeakPeriodNs();
-        const uint64_t paced_period = GetEffectiveExtPeriodNs();
+        const uint64_t paced_period = GetDesiredPacePeriodNs();
         if (vsync_shm_) {
             vsync_shm_->period_ns.store(paced_period, std::memory_order_release);
         }
@@ -3698,11 +3888,10 @@ private:
             const bool active =
                     vis && display_connected_.load(std::memory_order_acquire) &&
                     idle_ns <= kVsyncIdlePauseNs;
-            const bool use_internal_choreo = allow_fps_vote_.load(std::memory_order_acquire) ||
-                                             (ext_vsync_timerfd_ < 0);
-
             if (active) {
-                if (use_internal_choreo) {
+                UpdateAdaptiveInputState(now);
+                const bool use_direct_choreo = ShouldUseDirectChoreographer();
+                if (use_direct_choreo) {
                     if (ext_timer_armed_.load(std::memory_order_acquire)) {
                         DisarmExtVsyncTimer();
                     }
@@ -3710,25 +3899,25 @@ private:
                         AChoreographer_postVsyncCallback(choreographer_,
                                                          &HwcClient::OnChoreographerVsync, this);
                     }
-                } else {
+                } else if (!choreo_armed_.load(std::memory_order_acquire)) {
                     const uint64_t hw_period = GetPeakPeriodNs();
+                    const uint64_t paced_period = GetDesiredPacePeriodNs();
                     if (!ext_timer_armed_.exchange(true)) {
                         ext_vsync_resched_.store(false, std::memory_order_release);
-                        UpdateAdaptiveInputState(now);
-                        const uint64_t paced_period = GetEffectiveExtPeriodNs();
                         if (vsync_shm_) {
                             vsync_shm_->period_ns.store(paced_period, std::memory_order_release);
                         }
                         next_ext_vsync_ns_ = ComputeNextExtVsyncNs(now, paced_period, hw_period);
                         ArmExtVsyncTimerAbs(next_ext_vsync_ns_);
-                    } else if (ext_vsync_resched_.exchange(false, std::memory_order_acq_rel) &&
-                               !adaptive_low_fps_.load(std::memory_order_acquire)) {
-                        // Input woke external DP from 60Hz software pacing -> pull deadline in so
-                        // 120Hz resumes within 1 frame without touching physical DP link mode.
-                        if (next_ext_vsync_ns_ > now + hw_period + 500000ULL) {
-                            uint64_t snapped = (next_ext_vsync_ns_ > hw_period)
-                                                       ? (next_ext_vsync_ns_ - hw_period)
-                                                       : (now + 500000ULL);
+                    } else if (ext_vsync_resched_.exchange(false, std::memory_order_acq_rel)) {
+                        // Input or video start sped up pacing -> pull timer deadline in so
+                        // 60Hz/120Hz resumes within 1 frame without touching physical DP mode.
+                        if (next_ext_vsync_ns_ > now + paced_period + 500000ULL) {
+                            uint64_t snapped = now + paced_period;
+                            if (!allow_fps_vote_.load(std::memory_order_acquire) &&
+                                next_ext_vsync_ns_ > hw_period) {
+                                snapped = std::min(snapped, next_ext_vsync_ns_ - hw_period);
+                            }
                             if (snapped <= now + 500000ULL) {
                                 snapped = now + 500000ULL;
                             }
@@ -3811,9 +4000,16 @@ private:
     std::atomic<bool> allow_fps_vote_{true};
     std::atomic<uint32_t> target_refresh_mhz_{kDefaultRefreshMhz};
     std::atomic<uint64_t> hw_vsync_period_ns_{kDefaultPeriodNs};
-    std::atomic<bool> adaptive_low_fps_{false};
+    std::atomic<uint8_t> adaptive_tier_{0};
     std::atomic<bool> ext_vsync_resched_{false};
     std::atomic<uint64_t> last_input_ns_{0};
+    std::atomic<uint64_t> last_present_ns_{0};
+    std::atomic<uint64_t> low_rate_since_ns_{0};
+    std::atomic<uint32_t> measured_present_fps_x10_{0};
+    std::atomic<uint64_t> present_reset_gen_{0};
+    uint64_t display_present_reset_gen_ = 0;
+    uint64_t display_present_window_start_ns_ = 0;
+    uint32_t display_present_window_frames_ = 0;
     std::atomic<uint64_t> next_direct_handle_id_{1};
     std::unordered_map<uint32_t, std::shared_ptr<DirectBufHolder>> direct_bufs_;
     std::unordered_map<DirectTemplateKey, AHardwareBuffer*, DirectTemplateKeyHash>

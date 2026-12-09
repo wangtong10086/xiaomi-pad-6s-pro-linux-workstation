@@ -1,0 +1,193 @@
+From bd8e7b6d3419717bc61b1536dbd1f1e671291e98 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 19:50:39 +0800
+Subject: [PATCH 3/6] sheng: wire Win+1..9 launchTaskbarApp physical keyboard
+ shortcuts
+
+Change-Id: I370e621bdc1036224550c67b7920a534bad627c2
+---
+ .../internal/statusbar/IStatusBar.aidl        |  5 +++++
+ .../shared/recents/ILauncherProxy.aidl        |  5 +++++
+ .../navigationbar/TaskbarDelegate.java        | 13 ++++++++++++
+ .../systemui/statusbar/CommandQueue.java      | 15 ++++++++++++++
+ .../server/policy/PhoneWindowManager.java     | 20 +++++++++++++++++++
+ .../statusbar/StatusBarManagerInternal.java   |  3 +++
+ .../statusbar/StatusBarManagerService.java    | 10 ++++++++++
+ 7 files changed, 71 insertions(+)
+
+diff --git a/core/java/com/android/internal/statusbar/IStatusBar.aidl b/core/java/com/android/internal/statusbar/IStatusBar.aidl
+index 0bca6c2..9197a75 100644
+--- a/core/java/com/android/internal/statusbar/IStatusBar.aidl
++++ b/core/java/com/android/internal/statusbar/IStatusBar.aidl
+@@ -413,4 +413,9 @@ oneway interface IStatusBar
+     * @param displayId the id of the current display.
+     */
+     void moveFocusedTaskToDesktop(int displayId);
++
++    /**
++     * Launch the taskbar/dock app at the given index (0-based).
++     */
++    void launchTaskbarApp(int index);
+ }
+diff --git a/packages/SystemUI/shared/src/com/android/systemui/shared/recents/ILauncherProxy.aidl b/packages/SystemUI/shared/src/com/android/systemui/shared/recents/ILauncherProxy.aidl
+index 197122c..ba7ffd2 100644
+--- a/packages/SystemUI/shared/src/com/android/systemui/shared/recents/ILauncherProxy.aidl
++++ b/packages/SystemUI/shared/src/com/android/systemui/shared/recents/ILauncherProxy.aidl
+@@ -165,4 +165,9 @@ oneway interface ILauncherProxy {
+      * {@link ActionCornerConstants.Action} for all possible actions.
+      */
+     void onActionCornerActivated(int action, int displayId) = 39;
++
++    /**
++     * Sent when taskbar dock app launch is triggered by keyboard shortcut Win+1..9.
++     */
++    void launchTaskbarApp(int index) = 40;
+ }
+diff --git a/packages/SystemUI/src/com/android/systemui/navigationbar/TaskbarDelegate.java b/packages/SystemUI/src/com/android/systemui/navigationbar/TaskbarDelegate.java
+index b91759e..024e093 100644
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/TaskbarDelegate.java
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/TaskbarDelegate.java
+@@ -614,6 +614,19 @@ public class TaskbarDelegate implements CommandQueue.Callbacks,
+         }
+     }
+ 
++    @Override
++    public void launchTaskbarApp(int index) {
++        if (mLauncherProxyService.getProxy() == null) {
++            return;
++        }
++
++        try {
++            mLauncherProxyService.getProxy().launchTaskbarApp(index);
++        } catch (RemoteException e) {
++            Log.e(TAG, "launchTaskbarApp() failed", e);
++        }
++    }
++
+     @Override
+     public void appTransitionPending(int displayId, boolean forced) {
+         appTransitionPending(true);
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/CommandQueue.java b/packages/SystemUI/src/com/android/systemui/statusbar/CommandQueue.java
+index 1fbed91..73516f0 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/CommandQueue.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/CommandQueue.java
+@@ -189,6 +189,7 @@ public class CommandQueue extends IStatusBar.Stub implements
+     private static final int MSG_WALLET_ACTION_LAUNCH_GESTURE = 83 << MSG_SHIFT;
+     private static final int MSG_DISPLAY_REMOVE_SYSTEM_DECORATIONS = 85 << MSG_SHIFT;
+     private static final int MSG_DISABLE_ALL  = 86 << MSG_SHIFT;
++    private static final int MSG_LAUNCH_TASKBAR_APP = 87 << MSG_SHIFT;
+ 
+     public static final int FLAG_EXCLUDE_NONE = 0;
+     public static final int FLAG_EXCLUDE_SEARCH_PANEL = 1 << 0;
+@@ -289,6 +290,7 @@ public class CommandQueue extends IStatusBar.Stub implements
+         default void showRecentApps(boolean triggeredFromAltTab) { }
+         default void hideRecentApps(boolean triggeredFromAltTab, boolean triggeredFromHomeKey) { }
+         default void toggleTaskbar() { }
++        default void launchTaskbarApp(int index) { }
+         default void toggleRecentApps() { }
+         default void toggleSplitScreen() { }
+         default void preloadRecentApps() { }
+@@ -836,6 +838,14 @@ public class CommandQueue extends IStatusBar.Stub implements
+         }
+     }
+ 
++    @Override
++    public void launchTaskbarApp(int index) {
++        synchronized (mLock) {
++            mHandler.removeMessages(MSG_LAUNCH_TASKBAR_APP);
++            mHandler.obtainMessage(MSG_LAUNCH_TASKBAR_APP, index, 0, null).sendToTarget();
++        }
++    }
++
+     public void toggleRecentApps() {
+         synchronized (mLock) {
+             mHandler.removeMessages(MSG_TOGGLE_RECENT_APPS);
+@@ -1643,6 +1653,11 @@ public class CommandQueue extends IStatusBar.Stub implements
+                         callback.toggleTaskbar();
+                     }
+                     break;
++                case MSG_LAUNCH_TASKBAR_APP:
++                    for (Callbacks callback : mCallbacks) {
++                        callback.launchTaskbarApp(msg.arg1);
++                    }
++                    break;
+                 case MSG_TOGGLE_RECENT_APPS:
+                     for (Callbacks callback : mCallbacks) {
+                         callback.toggleRecentApps();
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index 3bb667f..5d64eeb 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -3989,6 +3989,19 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     return true;
+                 }
+         }
++
++        final int metaState = event.getMetaState();
++        final int shortcutMetaMask = KeyEvent.META_META_ON | KeyEvent.META_CTRL_ON
++                | KeyEvent.META_ALT_ON | KeyEvent.META_SHIFT_ON;
++        if ((metaState & shortcutMetaMask) == KeyEvent.META_META_ON
++                && keyCode >= KeyEvent.KEYCODE_1 && keyCode <= KeyEvent.KEYCODE_9) {
++            if (down && repeatCount == 0 && !keyguardOn && isUserSetupComplete()) {
++                final int index = keyCode - KeyEvent.KEYCODE_1;
++                mHandler.post(() -> launchTaskbarApp(index));
++            }
++            return true;
++        }
++
+         if (isValidGlobalKey(keyCode)
+                 && mGlobalKeyManager.handleGlobalKey(mContext, keyCode, event)) {
+             return true;
+@@ -4701,6 +4714,13 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
++    private void launchTaskbarApp(int index) {
++        StatusBarManagerInternal statusbar = getStatusBarManagerInternal();
++        if (statusbar != null) {
++            statusbar.launchTaskbarApp(index);
++        }
++    }
++
+     private void toggleRecentApps() {
+         mPreloadedRecentApps = false; // preloading no longer needs to be canceled
+         StatusBarManagerInternal statusbar = getStatusBarManagerInternal();
+diff --git a/services/core/java/com/android/server/statusbar/StatusBarManagerInternal.java b/services/core/java/com/android/server/statusbar/StatusBarManagerInternal.java
+index fde4e3c..7866e0d 100644
+--- a/services/core/java/com/android/server/statusbar/StatusBarManagerInternal.java
++++ b/services/core/java/com/android/server/statusbar/StatusBarManagerInternal.java
+@@ -135,6 +135,9 @@ public interface StatusBarManagerInternal {
+     /** Toggle the task bar stash state. */
+     void toggleTaskbar();
+ 
++    /** Launch the taskbar/dock app at the given index (0-based). */
++    void launchTaskbarApp(int index);
++
+     /** Toggle recents. */
+     void toggleRecentApps();
+ 
+diff --git a/services/core/java/com/android/server/statusbar/StatusBarManagerService.java b/services/core/java/com/android/server/statusbar/StatusBarManagerService.java
+index b448523..f86e3a4 100644
+--- a/services/core/java/com/android/server/statusbar/StatusBarManagerService.java
++++ b/services/core/java/com/android/server/statusbar/StatusBarManagerService.java
+@@ -504,6 +504,16 @@ public class StatusBarManagerService extends IStatusBarService.Stub implements D
+             }
+         }
+ 
++        @Override
++        public void launchTaskbarApp(int index) {
++            IStatusBar bar = mBar;
++            if (bar != null) {
++                try {
++                    bar.launchTaskbarApp(index);
++                } catch (RemoteException ex) {}
++            }
++        }
++
+         @Override
+         public void toggleRecentApps() {
+             IStatusBar bar = mBar;
+-- 
+2.43.0
+

@@ -60,6 +60,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Android-side SysCtrl helper daemon bridging Wi-Fi and Bluetooth Binder/framework APIs
@@ -96,6 +97,7 @@ public final class Main {
     private static final long IDLE_SAFETY_POLL_INTERVAL_MS = 30_000L;
     private static final long DEFAULT_PERF_BURST_MS = 800L;
     private static final long FOREGROUND_ENTRY_BURST_MS = 1200L;
+    private static final long BACKGROUND_TRANSITION_DEBOUNCE_MS = 500L;
     private static final long CGROUP_SWEEP_INTERVAL_MS = 4000L;
     // SM8550 little A510 cpu_capacity = 280/1024 (27.3%). Keep foreground uclamp.min > 280 so WALT
     // places RT KWin (rt_task_fits_capacity) and active Chrome threads (util >= sched_min_task_util_for_uclamp=51)
@@ -182,7 +184,9 @@ public final class Main {
     private static final AtomicBoolean sScreenOn = new AtomicBoolean(true);
     private static final AtomicBoolean sLinuxForeground = new AtomicBoolean(false);
     private static final AtomicBoolean sLinuxForegroundExplicit = new AtomicBoolean(false);
+    private static final AtomicBoolean sLinuxVisiblePerfHold = new AtomicBoolean(false);
     private static final AtomicInteger sLinuxDisplayId = new AtomicInteger(-1);
+    private static final AtomicLong sBgTransitionSeq = new AtomicLong(0L);
     private static volatile int sLastKnownLinuxDisplayId = Display.DEFAULT_DISPLAY;
     private static final AtomicBoolean sLinuxPerfBoosted = new AtomicBoolean(false);
     private static final AtomicInteger sLinuxPerfState = new AtomicInteger(PERF_STATE_UNKNOWN);
@@ -226,6 +230,7 @@ public final class Main {
     private static FileObserver sExtStateObserver;
     private static ScheduledFuture<?> sPendingFreeze;
     private static ScheduledFuture<?> sPendingPerfDecay;
+    private static ScheduledFuture<?> sPendingBackgroundTransition;
 
     private static final class ClientSession {
         final LocalSocket socket;
@@ -374,6 +379,10 @@ public final class Main {
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 sRunning.set(false);
                 cancelPendingFreeze();
+                synchronized (PERF_LOCK) {
+                    cancelPendingBackgroundTransitionLocked();
+                }
+                sLinuxVisiblePerfHold.set(false);
                 publishLinuxForegroundState(false, -1, false);
                 stopExtStateObserver();
                 clearNightLightAndRestore();
@@ -614,6 +623,27 @@ public final class Main {
         return pm;
     }
 
+    private static boolean isDisplayStateOn(int displayId) {
+        try {
+            IDisplayManager dm = getDisplayManager();
+            if (dm == null) {
+                return true;
+            }
+            DisplayInfo info = dm.getDisplayInfo(displayId);
+            return info != null && info.state == Display.STATE_ON;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static boolean isExternalOnlyModeActive() {
+        if (isDisplayStateOn(Display.DEFAULT_DISPLAY)) {
+            return false;
+        }
+        Map<String, String> ext = readExtStateMap();
+        return "1".equals(ext.get("connected")) && "1".equals(ext.get("internal_off"));
+    }
+
     private static int queryLinuxDisplayId() {
         try {
             KeyguardManager km = sKeyguard;
@@ -636,7 +666,10 @@ public final class Main {
                 if (top != null
                         && TERMINAL_PKG.equals(top.getPackageName())
                         && DISPLAY_ACTIVITY_CLS.equals(top.getClassName())) {
-                    return task.displayId >= 0 ? task.displayId : Display.DEFAULT_DISPLAY;
+                    int dispId = task.displayId >= 0 ? task.displayId : Display.DEFAULT_DISPLAY;
+                    if (isDisplayStateOn(dispId)) {
+                        return dispId;
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -759,6 +792,10 @@ public final class Main {
                 sStoppingLinux.set(true);
                 try {
                     cancelPendingFreeze();
+                    synchronized (PERF_LOCK) {
+                        cancelPendingBackgroundTransitionLocked();
+                    }
+                    sLinuxVisiblePerfHold.set(false);
                     sLinuxForeground.set(false);
                     sLinuxDisplayId.set(-1);
                     publishLinuxForegroundState(false, -1, true);
@@ -829,32 +866,44 @@ public final class Main {
             }
             case "set_linux_foreground": {
                 boolean fg = params.optBoolean("foreground", false);
-                int dispId;
+                boolean explicitLeave = params.optBoolean("explicitLeave", false);
+                sLinuxForegroundExplicit.set(true);
                 if (fg) {
+                    int dispId;
                     if (params.has("displayId") && params.optInt("displayId", -1) >= 0) {
                         dispId = params.optInt("displayId", Display.DEFAULT_DISPLAY);
                     } else {
                         int queried = queryLinuxDisplayId();
                         dispId = queried >= 0 ? queried : resolveDefaultLinuxDisplayId();
                     }
+                    synchronized (PERF_LOCK) {
+                        cancelPendingBackgroundTransitionLocked();
+                    }
+                    sLinuxVisiblePerfHold.set(false);
+                    boolean prevFg = sLinuxForeground.getAndSet(true);
+                    int prevDisp = sLinuxDisplayId.getAndSet(dispId);
+                    int prevKnown = sLastKnownLinuxDisplayId;
+                    if (dispId >= 0) {
+                        sLastKnownLinuxDisplayId = dispId;
+                    }
+                    publishLinuxForegroundState(true, dispId, true);
+                    syncNightLightSurfaceFlinger();
+                    syncLinuxPerfProfile(!prevFg);
+                    if (!prevFg || prevDisp != dispId || prevKnown != dispId) {
+                        sDisplayDirty.set(true);
+                        sBrightnessDirty.set(true);
+                        sVolumeDirty.set(true);
+                        wakeWatcher();
+                    }
                 } else {
-                    dispId = -1;
-                }
-                sLinuxForegroundExplicit.set(true);
-                boolean prevFg = sLinuxForeground.getAndSet(fg);
-                int prevDisp = sLinuxDisplayId.getAndSet(dispId);
-                int prevKnown = sLastKnownLinuxDisplayId;
-                if (fg && dispId >= 0) {
-                    sLastKnownLinuxDisplayId = dispId;
-                }
-                publishLinuxForegroundState(fg, dispId, true);
-                syncNightLightSurfaceFlinger();
-                syncLinuxPerfProfile(fg && !prevFg);
-                if (fg && (!prevFg || prevDisp != dispId || prevKnown != dispId)) {
-                    sDisplayDirty.set(true);
-                    sBrightnessDirty.set(true);
-                    sVolumeDirty.set(true);
-                    wakeWatcher();
+                    if (!sScreenOn.get() || sStoppingLinux.get()) {
+                        synchronized (PERF_LOCK) {
+                            cancelPendingBackgroundTransitionLocked();
+                        }
+                        applyConfirmedBackgroundState();
+                    } else {
+                        schedulePendingBackgroundTransition(explicitLeave);
+                    }
                 }
                 JSONObject res = buildPerfStatusJson();
                 res.put("ok", true);
@@ -1577,6 +1626,10 @@ public final class Main {
         if (!nowOn) {
             logInfo("Screen OFF -> dropping Linux perf boost and scheduling cgroup freeze ("
                     + SCREEN_OFF_FREEZE_DELAY_MS + "ms)");
+            synchronized (PERF_LOCK) {
+                cancelPendingBackgroundTransitionLocked();
+            }
+            sLinuxVisiblePerfHold.set(false);
             publishLinuxForegroundState(false, -1, false);
             syncNightLightSurfaceFlinger();
             applyLinuxPerfBoost(false);
@@ -1588,9 +1641,10 @@ public final class Main {
                 setCoreCtlEnabled(false, "screen_on_thaw");
             }
             thawLinuxGuiCgroup();
-            if (!sLinuxForegroundExplicit.get()) {
-                int dispId = queryLinuxDisplayId();
+            int dispId = queryLinuxDisplayId();
+            if (!sLinuxForegroundExplicit.get() || (!sLinuxForeground.get() && dispId >= 0)) {
                 boolean fg = dispId >= 0;
+                sLinuxVisiblePerfHold.set(false);
                 sLinuxForeground.set(fg);
                 sLinuxDisplayId.set(fg ? dispId : -1);
                 if (fg) {
@@ -1949,7 +2003,9 @@ public final class Main {
         if (raw.isEmpty()) {
             return;
         }
-        boolean fgActive = sScreenOn.get() && sLinuxForeground.get() && !sStoppingLinux.get();
+        boolean fgActive = sScreenOn.get()
+                && (sLinuxForeground.get() || sLinuxVisiblePerfHold.get())
+                && !sStoppingLinux.get();
         for (String line : raw.split("\\s+")) {
             if (line.isEmpty()) {
                 continue;
@@ -2047,6 +2103,112 @@ public final class Main {
         }
     }
 
+    private static void cancelPendingBackgroundTransitionLocked() {
+        sBgTransitionSeq.incrementAndGet();
+        if (sPendingBackgroundTransition != null) {
+            sPendingBackgroundTransition.cancel(false);
+            sPendingBackgroundTransition = null;
+        }
+    }
+
+    private static void applyConfirmedBackgroundState() {
+        sLinuxVisiblePerfHold.set(false);
+        sLinuxForeground.set(false);
+        sLinuxDisplayId.set(-1);
+        publishLinuxForegroundState(false, -1, true);
+        syncNightLightSurfaceFlinger();
+        applyLinuxPerfBoost(false);
+        syncCoreCtlPolicy("bg_confirmed");
+    }
+
+    private static void schedulePendingBackgroundTransition(boolean explicitLeave) {
+        synchronized (PERF_LOCK) {
+            long seq = sBgTransitionSeq.incrementAndGet();
+            if (sPendingBackgroundTransition != null) {
+                sPendingBackgroundTransition.cancel(false);
+                sPendingBackgroundTransition = null;
+            }
+            if (sFreezeScheduler == null || sFreezeScheduler.isShutdown()) {
+                completeDebouncedBackgroundTransition(seq, explicitLeave);
+                return;
+            }
+            sPendingBackgroundTransition = sFreezeScheduler.schedule(
+                    () -> completeDebouncedBackgroundTransition(seq, explicitLeave),
+                    BACKGROUND_TRANSITION_DEBOUNCE_MS,
+                    TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static void completeDebouncedBackgroundTransition(long seq, boolean explicitLeave) {
+        if (!sRunning.get() || sBgTransitionSeq.get() != seq) {
+            return;
+        }
+        if (!sScreenOn.get() || sStoppingLinux.get()) {
+            synchronized (PERF_LOCK) {
+                if (sBgTransitionSeq.get() != seq) {
+                    return;
+                }
+                sPendingBackgroundTransition = null;
+            }
+            applyConfirmedBackgroundState();
+            return;
+        }
+        // Query ActivityTaskManager outside PERF_LOCK to avoid blocking perf IPCs on Binder.
+        int visibleDisp = queryLinuxDisplayId();
+        boolean extOnly = (visibleDisp > Display.DEFAULT_DISPLAY) && isExternalOnlyModeActive();
+        if (sBgTransitionSeq.get() != seq) {
+            return;
+        }
+        synchronized (PERF_LOCK) {
+            if (sBgTransitionSeq.get() != seq) {
+                return;
+            }
+            sPendingBackgroundTransition = null;
+        }
+        if (visibleDisp >= 0) {
+            if (extOnly || explicitLeave) {
+                // DisplayActivity is still visibly hosting Linux on an active display (e.g.
+                // external_only where Display 0 OFF transiently took WM focus, or a display
+                // migration / canceled task switch). Keep full foreground state & uclamp.min.
+                sLinuxVisiblePerfHold.set(false);
+                sLinuxForeground.set(true);
+                sLinuxDisplayId.set(visibleDisp);
+                sLastKnownLinuxDisplayId = visibleDisp;
+                publishLinuxForegroundState(true, visibleDisp, true);
+                syncNightLightSurfaceFlinger();
+                synchronized (PERF_LOCK) {
+                    ensureLinuxPerfCgroupsLocked();
+                    if (sLinuxPerfState.get() <= PERF_STATE_BACKGROUND) {
+                        applyLinuxPerfStateLocked(PERF_STATE_FG_IDLE);
+                    }
+                }
+                syncCoreCtlPolicy("bg_suppressed_visible");
+                logInfo("Suppressed BACKGROUND_IDLE while DisplayActivity visible on active display "
+                        + visibleDisp + " (extOnly=" + extOnly + ", explicitLeave=" + explicitLeave + ")");
+                return;
+            }
+            // Non-explicit focus loss while DisplayActivity remains visible on an active display
+            // (e.g. extend mode with Android app focused on Display 0, or translucent overlay):
+            // drop foreground focus flag for media/OSD routing, but keep FOREGROUND_IDLE uclamp
+            // so visible Linux rendering never collapses onto A510 little cores.
+            sLinuxVisiblePerfHold.set(true);
+            sLinuxForeground.set(false);
+            sLinuxDisplayId.set(-1);
+            publishLinuxForegroundState(false, -1, true);
+            syncNightLightSurfaceFlinger();
+            synchronized (PERF_LOCK) {
+                cancelPendingPerfDecayLocked();
+                ensureLinuxPerfCgroupsLocked();
+                applyLinuxPerfStateLocked(PERF_STATE_FG_IDLE);
+            }
+            syncCoreCtlPolicy("bg_visible_hold");
+            logInfo("Holding FOREGROUND_IDLE uclamp while DisplayActivity remains visible on display "
+                    + visibleDisp);
+            return;
+        }
+        applyConfirmedBackgroundState();
+    }
+
     private static void applyLinuxPerfStateLocked(int targetState) {
         int prevState = sLinuxPerfState.get();
         if (prevState == targetState) {
@@ -2110,7 +2272,9 @@ public final class Main {
                 sPendingPerfDecay = sFreezeScheduler.schedule(() -> {
                     synchronized (PERF_LOCK) {
                         sPendingPerfDecay = null;
-                        if (sScreenOn.get() && sLinuxForeground.get() && !sStoppingLinux.get()) {
+                        if (sScreenOn.get()
+                                && (sLinuxForeground.get() || sLinuxVisiblePerfHold.get())
+                                && !sStoppingLinux.get()) {
                             applyLinuxPerfStateLocked(PERF_STATE_FG_IDLE);
                         } else {
                             applyLinuxPerfStateLocked(PERF_STATE_BACKGROUND);
@@ -2213,7 +2377,9 @@ public final class Main {
     }
 
     private static void syncLinuxPerfProfile(boolean migrateProcs) {
-        boolean shouldBoost = sScreenOn.get() && sLinuxForeground.get() && !sStoppingLinux.get();
+        boolean shouldBoost = sScreenOn.get()
+                && (sLinuxForeground.get() || sLinuxVisiblePerfHold.get())
+                && !sStoppingLinux.get();
         synchronized (PERF_LOCK) {
             ensureLinuxPerfCgroupsLocked();
             boolean kwinStale = sBoostedKwinPid <= 0
@@ -2230,6 +2396,8 @@ public final class Main {
         JSONObject out = new JSONObject();
         out.put("screenOn", sScreenOn.get());
         out.put("linuxForeground", sLinuxForeground.get());
+        out.put("visiblePerfHold", sLinuxVisiblePerfHold.get());
+        out.put("pendingBackgroundTransition", sPendingBackgroundTransition != null);
         out.put("linuxDisplayId", sLinuxDisplayId.get());
         out.put("activeLinuxDisplayId", resolveActiveLinuxDisplayId());
         out.put("explicitForeground", sLinuxForegroundExplicit.get());
@@ -2303,9 +2471,19 @@ public final class Main {
                         btNotify = true;
                     }
                     syncCoreCtlPolicy("watcher_poll");
-                    if (sScreenOn.get() && sLinuxForeground.get() && !sStoppingLinux.get()) {
+                    if (sScreenOn.get()
+                            && (sLinuxForeground.get() || sLinuxVisiblePerfHold.get())
+                            && !sStoppingLinux.get()) {
                         synchronized (PERF_LOCK) {
                             maybeSweepLinuxCgroupsLocked();
+                        }
+                    }
+                    if (sLinuxVisiblePerfHold.get() && !sLinuxForeground.get() && !sStoppingLinux.get()) {
+                        int heldDisp = queryLinuxDisplayId();
+                        if (heldDisp < 0) {
+                            sLinuxVisiblePerfHold.set(false);
+                            applyLinuxPerfBoost(false);
+                            syncCoreCtlPolicy("watcher_hold_clear");
                         }
                     }
                     if (!sLinuxForegroundExplicit.get()) {

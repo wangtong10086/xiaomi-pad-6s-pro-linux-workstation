@@ -1,0 +1,31 @@
+From d2a19315db5b7a3b794acbf60ffc5d020c680dab Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 09:55:56 +0800
+Subject: [PATCH 2/2] sheng-kernel: Include bits/epoll_event.h to avoid
+ redefinition conflict in libar-pal
+
+---
+ kernel-headers/linux/eventpoll.h | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/kernel-headers/linux/eventpoll.h b/kernel-headers/linux/eventpoll.h
+index 27fff48..2f632a5 100644
+--- a/kernel-headers/linux/eventpoll.h
++++ b/kernel-headers/linux/eventpoll.h
+@@ -74,10 +74,8 @@
+ #define EPOLL_PACKED
+ #endif
+ 
+-struct epoll_event {
+-	__poll_t events;
+-	__u64 data;
+-} EPOLL_PACKED;
++/* In Bionic, struct epoll_event is provided by <bits/epoll_event.h> */
++#include <bits/epoll_event.h>
+ 
+ #ifdef CONFIG_PM_SLEEP
+ static __inline__ void ep_take_care_of_epollwakeup(struct epoll_event *epev)
+-- 
+2.43.0
+

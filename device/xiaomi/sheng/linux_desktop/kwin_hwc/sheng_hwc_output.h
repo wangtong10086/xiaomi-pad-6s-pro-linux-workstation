@@ -52,10 +52,21 @@ public:
     void present(const std::shared_ptr<KWin::OutputFrame> &frame, bool frameSubmitted = true, uint64_t slotBusySkips = 0);
     void discardPendingFrame() { m_frame.reset(); }
 
+    void notifyUserActivity();
+    void notifyMediaActivity();
+    void setPipeWireAudioActive(bool active);
+
     bool isInhibitedByVisibility() const;
     bool queryDisplayVisible() const;
 
 private:
+    enum class IdlePaceTier {
+        None,
+        Mid30,
+        Deep20,
+    };
+    struct PipeWireAudioMonitor;
+
     void onSoftwareVblank(std::chrono::nanoseconds timestamp);
     void onExternalVsyncReadable();
     void onWatchdogTimeout();
@@ -64,6 +75,8 @@ private:
     void completePendingFrame(std::chrono::nanoseconds timestamp);
     void setVisibilityInhibited(bool inhibited);
     void syncRenderLoopRefreshFromShm(uint64_t shmPeriodNs);
+    void probeVidcVideoDecodeActive(std::chrono::nanoseconds now);
+    void applyEffectiveRefreshRate(std::chrono::nanoseconds now, bool wakeRenderLoopTimer, const char *wakeReason);
     QList<std::shared_ptr<KWin::OutputMode>> buildAdaptiveModes(const QSize &pixelSize, int peakRefreshMhz);
     std::chrono::nanoseconds nextMonotonicTimestamp(uint64_t hintNs = 0);
 
@@ -73,6 +86,17 @@ private:
     std::shared_ptr<KWin::OutputMode> m_peakMode;
     std::shared_ptr<KWin::OutputMode> m_adaptiveLowMode;
     int m_nominalRefreshMhz = 144000;
+    int m_baseRefreshMhz = 144000;
+
+    bool m_idlePacingEnabled = true;
+    IdlePaceTier m_idlePaceTier = IdlePaceTier::None;
+    std::chrono::nanoseconds m_lastInputActivityNs{0};
+    std::chrono::nanoseconds m_lastMediaActivityNs{0};
+    bool m_pipewireAudioActive = false;
+    std::chrono::nanoseconds m_lastVidcProbeNs{0};
+    uint64_t m_lastVidcIrqCount = 0;
+    bool m_haveVidcIrqBaseline = false;
+    std::unique_ptr<PipeWireAudioMonitor> m_pwAudioMonitor;
 
     std::shared_ptr<KWin::OutputFrame> m_frame;
     std::chrono::nanoseconds m_lastPresentedNs{0};

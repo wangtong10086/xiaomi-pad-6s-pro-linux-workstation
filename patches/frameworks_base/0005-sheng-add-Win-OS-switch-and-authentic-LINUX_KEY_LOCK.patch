@@ -1,0 +1,632 @@
+From 254200b8267f7dd1b12482c0488b8a72c8d5e89c Mon Sep 17 00:00:00 2001
+From: Xiaomi Pad 6S Pro Linux Workstation
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 00:10:50 +0800
+Subject: [PATCH 5/6] sheng: add Win+` OS switch and authentic #LINUX_KEY_LOCK
+ shortcut bypass
+
+---
+ .../server/input/KeyGestureController.java    | 259 ++++++++++++++++++
+ .../server/policy/PhoneWindowManager.java     | 200 +++++++++++++-
+ 2 files changed, 444 insertions(+), 15 deletions(-)
+
+diff --git a/services/core/java/com/android/server/input/KeyGestureController.java b/services/core/java/com/android/server/input/KeyGestureController.java
+index b8e10e5..b24fdb5 100644
+--- a/services/core/java/com/android/server/input/KeyGestureController.java
++++ b/services/core/java/com/android/server/input/KeyGestureController.java
+@@ -41,10 +41,15 @@ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.annotation.SuppressLint;
+ import android.annotation.UserIdInt;
++import android.app.ActivityOptions;
++import android.content.ActivityNotFoundException;
++import android.content.ComponentName;
+ import android.content.ContentResolver;
+ import android.content.Context;
++import android.content.Intent;
+ import android.content.PermissionChecker;
+ import android.content.pm.PackageManager;
++import android.content.pm.PackageManagerInternal;
+ import android.content.res.Resources;
+ import android.database.ContentObserver;
+ import android.hardware.display.DisplayManager;
+@@ -56,6 +61,8 @@ import android.hardware.input.IKeyGestureHandler;
+ import android.hardware.input.InputGestureData;
+ import android.hardware.input.InputManager;
+ import android.hardware.input.KeyGestureEvent;
++import android.os.Binder;
++import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.IBinder;
+ import android.os.Looper;
+@@ -227,6 +234,24 @@ final class KeyGestureController {
+     @GuardedBy("mUserLock")
+     private int mCurrentUserId = UserHandle.USER_SYSTEM;
+ 
++    private static final String TERMINAL_PACKAGE = "com.android.virtualization.terminal";
++    private static final String TERMINAL_DISPLAY_ACTIVITY =
++            "com.android.virtualization.terminal.DisplayActivity";
++    private static final String LINUX_KEY_LOCK_SUFFIX = "#LINUX_KEY_LOCK";
++    private static final String EXTRA_SWITCH_TO_LINUX =
++            "com.android.virtualization.terminal.EXTRA_SWITCH_TO_LINUX";
++    private static final String EXTRA_TOGGLE_OS_SWITCH =
++            "com.android.virtualization.terminal.EXTRA_TOGGLE_OS_SWITCH";
++
++    private final Object mSystemTerminalUidsLock = new Object();
++    @GuardedBy("mSystemTerminalUidsLock")
++    private final SparseIntArray mSystemTerminalUidsByUser = new SparseIntArray();
++    private volatile PackageManagerInternal mPackageManagerInternal;
++
++    private final Object mOsSwitchLock = new Object();
++    @GuardedBy("mOsSwitchLock")
++    private final Set<Integer> mConsumedOsSwitchDevices = new HashSet<>();
++
+     // Pending actions
+     private boolean mPendingMetaAction;
+     private boolean mPendingCapsLockToggle;
+@@ -665,6 +690,19 @@ final class KeyGestureController {
+             return result;
+         }
+ 
++        final KeyInterceptionInfo focusInfo = getKeyInterceptionInfo(focus);
++        if (handleOsSwitchHotkey(focusInfo, event)) {
++            return KEY_INTERCEPT_RESULT_CONSUMED;
++        }
++
++        if (!isLinuxLockKeepActiveKey(keyCode) && isLinuxDesktopShortcutLocked(focusInfo)) {
++            mPendingMetaAction = false;
++            mPendingCapsLockToggle = false;
++            mPendingHideRecentSwitcher = false;
++            mHandler.removeMessages(MSG_EXIT_FOCUSED_APP);
++            return KEY_INTERCEPT_RESULT_NOT_CONSUMED;
++        }
++
+         // TODO(b/358569822) Remove below once we have nicer API for listening to shortcuts
+         if ((event.isMetaPressed() || KeyEvent.isMetaKey(event.getKeyCode()))
+                 && shouldInterceptShortcuts(focus)) {
+@@ -1165,6 +1203,10 @@ final class KeyGestureController {
+     }
+ 
+     private boolean interceptUnhandledShortcuts(IBinder focusedToken, KeyEvent event) {
++        if (!isLinuxLockKeepActiveKey(event.getKeyCode())
++                && isLinuxDesktopShortcutLocked(getKeyInterceptionInfo(focusedToken))) {
++            return false;
++        }
+         if (DEBUG) {
+             Slog.d(TAG, "interceptUnhandledShortcuts: event = " + event);
+         }
+@@ -1257,6 +1299,15 @@ final class KeyGestureController {
+     }
+ 
+     private void handleKeyGesture(AidlKeyGestureEvent event, @Nullable IBinder focusedToken) {
++        if (!isHardwareKeepActiveGesture(event)) {
++            final boolean locked = focusedToken != null
++                    ? isLinuxDesktopShortcutLocked(getKeyInterceptionInfo(focusedToken))
++                    : (event.keycodes != null && event.keycodes.length > 0
++                            && isLinuxDesktopShortcutLockedForDisplay(event.displayId));
++            if (locked) {
++                return;
++            }
++        }
+         if (mVisibleBackgroundUsersEnabled && event.displayId != DEFAULT_DISPLAY
+                 && shouldIgnoreGestureEventForVisibleBackgroundUser(event.gestureType,
+                 event.displayId)) {
+@@ -1968,6 +2019,214 @@ final class KeyGestureController {
+         }
+     }
+ 
++    @Nullable
++    private KeyInterceptionInfo getKeyInterceptionInfo(@Nullable IBinder focus) {
++        if (focus == null || mWindowManagerInternal == null) {
++            return null;
++        }
++        return mWindowManagerInternal.getKeyInterceptionInfoFromToken(focus);
++    }
++
++    @Nullable
++    private PackageManagerInternal getPackageManagerInternal() {
++        PackageManagerInternal pmi = mPackageManagerInternal;
++        if (pmi == null) {
++            pmi = LocalServices.getService(PackageManagerInternal.class);
++            if (pmi != null) {
++                mPackageManagerInternal = pmi;
++            }
++        }
++        return pmi;
++    }
++
++    private int getSystemTerminalUid(int userId) {
++        if (userId < 0) {
++            return Process.INVALID_UID;
++        }
++        synchronized (mSystemTerminalUidsLock) {
++            final int cached = mSystemTerminalUidsByUser.get(userId, Process.INVALID_UID);
++            if (cached >= 0) {
++                return cached;
++            }
++        }
++        final PackageManagerInternal pmi = getPackageManagerInternal();
++        if (pmi == null) {
++            return Process.INVALID_UID;
++        }
++        final int resolvedUid = pmi.getPackageUid(
++                TERMINAL_PACKAGE, PackageManager.MATCH_SYSTEM_ONLY, userId);
++        if (resolvedUid >= 0) {
++            synchronized (mSystemTerminalUidsLock) {
++                mSystemTerminalUidsByUser.put(userId, resolvedUid);
++            }
++        }
++        return resolvedUid;
++    }
++
++    private boolean isAuthenticSystemTerminal(@Nullable KeyInterceptionInfo focus) {
++        if (focus == null || focus.windowOwnerUid < 0) {
++            return false;
++        }
++        final int expectedUid = getSystemTerminalUid(UserHandle.getUserId(focus.windowOwnerUid));
++        return expectedUid >= 0 && focus.windowOwnerUid == expectedUid;
++    }
++
++    private boolean isLinuxDesktopShortcutLocked(@Nullable KeyInterceptionInfo focus) {
++        return isAuthenticSystemTerminal(focus)
++                && focus.windowTitle != null
++                && focus.windowTitle.endsWith(LINUX_KEY_LOCK_SUFFIX);
++    }
++
++    private boolean isLinuxDesktopShortcutLockedForDisplay(int displayId) {
++        if (mWindowManagerInternal == null) {
++            return false;
++        }
++        final IBinder winToken = mWindowManagerInternal.getFocusedWindowTokenFromWindowStates();
++        if (winToken == null) {
++            return false;
++        }
++        final int focusedDisplayId = mWindowManagerInternal.getDisplayIdForWindow(winToken);
++        if (displayId != Display.INVALID_DISPLAY && focusedDisplayId != displayId) {
++            return false;
++        }
++        final String windowName = mWindowManagerInternal.getWindowName(winToken);
++        if (windowName == null || !windowName.endsWith(LINUX_KEY_LOCK_SUFFIX)) {
++            return false;
++        }
++        final int currentUserId;
++        synchronized (mUserLock) {
++            currentUserId = mCurrentUserId;
++        }
++        final int expectedUid = getSystemTerminalUid(currentUserId);
++        return expectedUid >= 0 && mWindowManagerInternal.isUidFocused(expectedUid);
++    }
++
++    private boolean isKeyguardActive(int displayId) {
++        final int targetDisplayId = displayId != Display.INVALID_DISPLAY
++                ? displayId : DEFAULT_DISPLAY;
++        if (mWindowManagerCallbacks.isKeyguardLocked(targetDisplayId)) {
++            return true;
++        }
++        return mWindowManagerInternal != null
++                && (mWindowManagerInternal.isKeyguardLocked()
++                        || mWindowManagerInternal.isKeyguardShowingAndNotOccluded());
++    }
++
++    private static boolean isLinuxLockKeepActiveKey(int keyCode) {
++        switch (keyCode) {
++            case KeyEvent.KEYCODE_POWER:
++            case KeyEvent.KEYCODE_SLEEP:
++            case KeyEvent.KEYCODE_SOFT_SLEEP:
++            case KeyEvent.KEYCODE_WAKEUP:
++            case KeyEvent.KEYCODE_VOLUME_UP:
++            case KeyEvent.KEYCODE_VOLUME_DOWN:
++            case KeyEvent.KEYCODE_VOLUME_MUTE:
++            case KeyEvent.KEYCODE_BRIGHTNESS_DOWN:
++            case KeyEvent.KEYCODE_BRIGHTNESS_UP:
++                return true;
++            default:
++                return false;
++        }
++    }
++
++    private static boolean isHardwareKeepActiveGesture(AidlKeyGestureEvent event) {
++        switch (event.gestureType) {
++            case KeyGestureEvent.KEY_GESTURE_TYPE_TOGGLE_POWER:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_SLEEP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_WAKEUP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_VOLUME_UP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_VOLUME_DOWN:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_VOLUME_MUTE:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_SYSTEM_MUTE:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_BRIGHTNESS_UP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_BRIGHTNESS_DOWN:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_KEYBOARD_BACKLIGHT_UP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_KEYBOARD_BACKLIGHT_DOWN:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_KEYBOARD_BACKLIGHT_TOGGLE:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_SCREENSHOT_CHORD:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_GLOBAL_ACTIONS:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_RINGER_TOGGLE_CHORD:
++                return true;
++            case KeyGestureEvent.KEY_GESTURE_TYPE_LAUNCH_ASSISTANT:
++                if ((event.flags & KeyGestureEvent.FLAG_LONG_PRESS) != 0
++                        && event.keycodes != null) {
++                    for (int code : event.keycodes) {
++                        if (code == KeyEvent.KEYCODE_POWER) {
++                            return true;
++                        }
++                    }
++                }
++                return false;
++            default:
++                return false;
++        }
++    }
++
++    private boolean handleOsSwitchHotkey(@Nullable KeyInterceptionInfo focusInfo, KeyEvent event) {
++        if (event.getKeyCode() != KeyEvent.KEYCODE_GRAVE) {
++            return false;
++        }
++        final int action = event.getAction();
++        final int deviceId = event.getDeviceId();
++        if (action == KeyEvent.ACTION_DOWN) {
++            if (event.getRepeatCount() == 0) {
++                final int modifierMask = KeyEvent.META_CTRL_MASK | KeyEvent.META_ALT_MASK
++                        | KeyEvent.META_SHIFT_MASK;
++                if (event.isMetaPressed() && (event.getMetaState() & modifierMask) == 0
++                        && !isKeyguardActive(event.getDisplayId())) {
++                    mPendingMetaAction = false;
++                    mPendingCapsLockToggle = false;
++                    mPendingHideRecentSwitcher = false;
++                    mHandler.removeMessages(MSG_EXIT_FOCUSED_APP);
++                    synchronized (mOsSwitchLock) {
++                        mConsumedOsSwitchDevices.add(deviceId);
++                    }
++                    final int launchDisplayId = event.getDisplayId() != Display.INVALID_DISPLAY
++                            ? event.getDisplayId() : DEFAULT_DISPLAY;
++                    final boolean toggleOsSwitch = isAuthenticSystemTerminal(focusInfo)
++                            && focusInfo.windowTitle != null
++                            && focusInfo.windowTitle.contains("DisplayActivity");
++                    mHandler.post(() -> launchLinuxOsSwitch(launchDisplayId, toggleOsSwitch));
++                    return true;
++                }
++                synchronized (mOsSwitchLock) {
++                    mConsumedOsSwitchDevices.remove(deviceId);
++                }
++                return false;
++            }
++            synchronized (mOsSwitchLock) {
++                return mConsumedOsSwitchDevices.contains(deviceId);
++            }
++        } else if (action == KeyEvent.ACTION_UP || event.isCanceled()) {
++            synchronized (mOsSwitchLock) {
++                return mConsumedOsSwitchDevices.remove(deviceId);
++            }
++        }
++        return false;
++    }
++
++    private void launchLinuxOsSwitch(int displayId, boolean toggleOsSwitch) {
++        final Intent intent = new Intent();
++        intent.setComponent(new ComponentName(TERMINAL_PACKAGE, TERMINAL_DISPLAY_ACTIVITY));
++        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
++        if (toggleOsSwitch) {
++            intent.putExtra(EXTRA_TOGGLE_OS_SWITCH, true);
++        } else {
++            intent.putExtra(EXTRA_SWITCH_TO_LINUX, true);
++        }
++        final ActivityOptions options = ActivityOptions.makeBasic();
++        options.setLaunchDisplayId(displayId);
++        final Bundle optionsBundle = options.toBundle();
++        final long ident = Binder.clearCallingIdentity();
++        try {
++            mContext.startActivityAsUser(intent, optionsBundle, UserHandle.CURRENT);
++        } catch (ActivityNotFoundException | SecurityException e) {
++            Slog.w(TAG, "Failed to launch Linux OS switch activity", e);
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
+     // TODO(b/416681006): Add more state and verification code common to all stages.
+     //  e.g. If previous stage consumes key down but doesn't consume key up, have policy to
+     //  determine whether to consume shortcuts or not.
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index 5d64eeb..e69ccb2 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -149,6 +149,7 @@ import android.content.PermissionChecker;
+ import android.content.pm.ActivityInfo;
+ import android.content.pm.ApplicationInfo;
+ import android.content.pm.PackageManager;
++import android.content.pm.PackageManagerInternal;
+ import android.content.pm.ResolveInfo;
+ import android.content.res.Configuration;
+ import android.content.res.Resources;
+@@ -210,6 +211,7 @@ import android.util.MutableBoolean;
+ import android.util.PrintWriterPrinter;
+ import android.util.Slog;
+ import android.util.SparseArray;
++import android.util.SparseIntArray;
+ import android.util.proto.ProtoOutputStream;
+ import android.view.Display;
+ import android.view.DisplayInfo;
+@@ -233,6 +235,7 @@ import android.widget.Toast;
+ import android.window.DesktopExperienceFlags;
+ 
+ import com.android.internal.R;
++import com.android.internal.annotations.GuardedBy;
+ import com.android.internal.annotations.VisibleForTesting;
+ import com.android.internal.app.AssistUtils;
+ import com.android.internal.display.BrightnessUtils;
+@@ -767,6 +770,14 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     PowerManager.WakeLock mPowerKeyWakeLock;
+     boolean mHavePendingMediaKeyRepeatWithWakeLock;
+ 
++    private static final String TERMINAL_PACKAGE = "com.android.virtualization.terminal";
++    private static final String LINUX_KEY_LOCK_SUFFIX = "#LINUX_KEY_LOCK";
++
++    private final Object mSystemTerminalUidsLock = new Object();
++    @GuardedBy("mSystemTerminalUidsLock")
++    private final SparseIntArray mSystemTerminalUidsByUser = new SparseIntArray();
++    private volatile PackageManagerInternal mPackageManagerInternal;
++
+     private int mCurrentUserId;
+ 
+     private AssistUtils mAssistUtils;
+@@ -3911,6 +3922,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     // {@link handleKeyGesture()}
+     private boolean interceptSystemKeysAndShortcuts(IBinder focusedToken, KeyEvent event) {
+         final int keyCode = event.getKeyCode();
++        if (!isLinuxLockKeepActiveKey(keyCode) && isLinuxDesktopShortcutLocked(focusedToken)) {
++            return false;
++        }
+         final int repeatCount = event.getRepeatCount();
+         final boolean canceled = event.isCanceled();
+         final boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+@@ -4068,6 +4082,15 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         if (complete && isPowerKeyPressed) {
+             mPowerKeyHandled = true;
+         }
++        if (!isHardwareKeepActiveGesture(event)) {
++            final boolean locked = focusedToken != null
++                    ? isLinuxDesktopShortcutLocked(focusedToken)
++                    : (event.getKeycodes().length > 0
++                            && isLinuxDesktopShortcutLockedForDisplay(displayId));
++            if (locked) {
++                return;
++            }
++        }
+         switch (gestureType) {
+             case KeyGestureEvent.KEY_GESTURE_TYPE_RECENT_APPS:
+                 if (complete) {
+@@ -5550,15 +5573,18 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 break;
+             }
+             case KeyEvent.KEYCODE_VOICE_ASSIST: {
+-                if (!down) {
+-                    mBroadcastWakeLock.acquire();
+-                    Message msg = mHandler.obtainMessage(MSG_LAUNCH_VOICE_ASSIST_WITH_WAKE_LOCK);
+-                    msg.setAsynchronous(true);
+-                    msg.sendToTarget();
+-                    notifyKeyGestureCompleted(event,
+-                            KeyGestureEvent.KEY_GESTURE_TYPE_LAUNCH_VOICE_ASSISTANT);
++                if (!isLinuxDesktopShortcutLockedForDisplay(displayId)) {
++                    if (!down) {
++                        mBroadcastWakeLock.acquire();
++                        Message msg = mHandler.obtainMessage(
++                                MSG_LAUNCH_VOICE_ASSIST_WITH_WAKE_LOCK);
++                        msg.setAsynchronous(true);
++                        msg.sendToTarget();
++                        notifyKeyGestureCompleted(event,
++                                KeyGestureEvent.KEY_GESTURE_TYPE_LAUNCH_VOICE_ASSISTANT);
++                    }
++                    result &= ~ACTION_PASS_TO_USER;
+                 }
+-                result &= ~ACTION_PASS_TO_USER;
+                 break;
+             }
+             case KeyEvent.KEYCODE_WINDOW: {
+@@ -5681,6 +5707,16 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             }
+         }
+ 
++        final int keyCode = event.getKeyCode();
++        if (keyCode != KEYCODE_POWER
++                && (keyCode == KeyEvent.KEYCODE_APP_SWITCH
++                        || keyCode == KeyEvent.KEYCODE_ASSIST
++                        || keyCode == KeyEvent.KEYCODE_BACK
++                        || keyCode == KeyEvent.KEYCODE_STYLUS_BUTTON_TAIL)
++                && isLinuxDesktopShortcutLockedForDisplay(event.getDisplayId())) {
++            return;
++        }
++
+         mSingleKeyGestureDetector.interceptKey(event, interactive, defaultDisplayOn);
+     }
+ 
+@@ -7820,9 +7856,20 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             return false;
+         }
+ 
++        final boolean isXiaomiFallbackKey = (isXiaomiDevice || event.getDeviceId() <= 0)
++                && (keyCode == KeyEvent.KEYCODE_F3 || keyCode == KeyEvent.KEYCODE_MUTE
++                        || keyCode == KeyEvent.KEYCODE_F12
++                        || keyCode == KeyEvent.KEYCODE_F4
++                        || keyCode == KeyEvent.KEYCODE_F5);
++        final boolean isXiaomiExtraMediaKey = scanCode == 191 || keyCode == KeyEvent.KEYCODE_F21
++                || scanCode == 193 || keyCode == KeyEvent.KEYCODE_F23
++                || scanCode == 194 || keyCode == KeyEvent.KEYCODE_F24;
++        final boolean linuxLocked = (isXiaomiFallbackKey || isXiaomiExtraMediaKey)
++                && isLinuxDesktopShortcutLockedForDisplay(displayId);
++
+         // Xiaomi Pad 6S Pro keyboard F3 Mic Mute key sends scanCode 190 -> KEYCODE_F20 (333)
+         if (scanCode == 190 || keyCode == KeyEvent.KEYCODE_F20
+-                || ((isXiaomiDevice || event.getDeviceId() <= 0)
++                || (!linuxLocked && (isXiaomiDevice || event.getDeviceId() <= 0)
+                         && (keyCode == KeyEvent.KEYCODE_F3 || keyCode == KeyEvent.KEYCODE_MUTE))) {
+             if (down && event.getRepeatCount() == 0) {
+                 mHandler.post(() -> {
+@@ -7839,9 +7886,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+ 
+         // Xiaomi Pad 6S Pro keyboard F12 Lock Screen key sends scanCode 191 -> KEYCODE_F21 (334)
+-        if (scanCode == 191 || keyCode == KeyEvent.KEYCODE_F21
++        if (!linuxLocked && (scanCode == 191 || keyCode == KeyEvent.KEYCODE_F21
+                 || ((isXiaomiDevice || event.getDeviceId() <= 0)
+-                        && keyCode == KeyEvent.KEYCODE_F12)) {
++                        && keyCode == KeyEvent.KEYCODE_F12))) {
+             if (down && event.getRepeatCount() == 0) {
+                 lockNow(null);
+                 mPowerManager.goToSleep(SystemClock.uptimeMillis(),
+@@ -7851,9 +7898,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+ 
+         // Xiaomi Pad 6S Pro keyboard F4 DND key sends scanCode 193 -> KEYCODE_F23 (336)
+-        if (scanCode == 193 || keyCode == KeyEvent.KEYCODE_F23
++        if (!linuxLocked && (scanCode == 193 || keyCode == KeyEvent.KEYCODE_F23
+                 || ((isXiaomiDevice || event.getDeviceId() <= 0)
+-                        && keyCode == KeyEvent.KEYCODE_F4)) {
++                        && keyCode == KeyEvent.KEYCODE_F4))) {
+             if (down && event.getRepeatCount() == 0) {
+                 mHandler.post(() -> {
+                     NotificationManager nm =
+@@ -7872,9 +7919,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+ 
+         // Xiaomi Pad 6S Pro keyboard F5 AI Assistant key sends scanCode 194 -> KEYCODE_F24 (337)
+-        if (scanCode == 194 || keyCode == KeyEvent.KEYCODE_F24
++        if (!linuxLocked && (scanCode == 194 || keyCode == KeyEvent.KEYCODE_F24
+                 || ((isXiaomiDevice || event.getDeviceId() <= 0)
+-                        && keyCode == KeyEvent.KEYCODE_F5)) {
++                        && keyCode == KeyEvent.KEYCODE_F5))) {
+             if (down && event.getRepeatCount() == 0) {
+                 mHandler.post(() -> launchAiAssistant(event, displayId));
+             }
+@@ -7884,6 +7931,129 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         return false;
+     }
+ 
++    @Nullable
++    private PackageManagerInternal getPackageManagerInternal() {
++        PackageManagerInternal pmi = mPackageManagerInternal;
++        if (pmi == null) {
++            pmi = LocalServices.getService(PackageManagerInternal.class);
++            if (pmi != null) {
++                mPackageManagerInternal = pmi;
++            }
++        }
++        return pmi;
++    }
++
++    private int getSystemTerminalUid(int userId) {
++        if (userId < 0) {
++            return Process.INVALID_UID;
++        }
++        synchronized (mSystemTerminalUidsLock) {
++            final int cached = mSystemTerminalUidsByUser.get(userId, Process.INVALID_UID);
++            if (cached >= 0) {
++                return cached;
++            }
++        }
++        final PackageManagerInternal pmi = getPackageManagerInternal();
++        if (pmi == null) {
++            return Process.INVALID_UID;
++        }
++        final int resolvedUid = pmi.getPackageUid(
++                TERMINAL_PACKAGE, PackageManager.MATCH_SYSTEM_ONLY, userId);
++        if (resolvedUid >= 0) {
++            synchronized (mSystemTerminalUidsLock) {
++                mSystemTerminalUidsByUser.put(userId, resolvedUid);
++            }
++        }
++        return resolvedUid;
++    }
++
++    private boolean isLinuxDesktopShortcutLocked(@Nullable KeyInterceptionInfo focus) {
++        if (focus == null || focus.windowOwnerUid < 0
++                || focus.windowTitle == null
++                || !focus.windowTitle.endsWith(LINUX_KEY_LOCK_SUFFIX)) {
++            return false;
++        }
++        final int expectedUid = getSystemTerminalUid(UserHandle.getUserId(focus.windowOwnerUid));
++        return expectedUid >= 0 && focus.windowOwnerUid == expectedUid;
++    }
++
++    private boolean isLinuxDesktopShortcutLocked(@Nullable IBinder focusedToken) {
++        if (focusedToken == null || mWindowManagerInternal == null) {
++            return false;
++        }
++        return isLinuxDesktopShortcutLocked(
++                mWindowManagerInternal.getKeyInterceptionInfoFromToken(focusedToken));
++    }
++
++    private boolean isLinuxDesktopShortcutLockedForDisplay(int displayId) {
++        if (mWindowManagerInternal == null) {
++            return false;
++        }
++        final IBinder winToken = mWindowManagerInternal.getFocusedWindowTokenFromWindowStates();
++        if (winToken == null) {
++            return false;
++        }
++        final int focusedDisplayId = mWindowManagerInternal.getDisplayIdForWindow(winToken);
++        if (displayId != Display.INVALID_DISPLAY && focusedDisplayId != displayId) {
++            return false;
++        }
++        final String windowName = mWindowManagerInternal.getWindowName(winToken);
++        if (windowName == null || !windowName.endsWith(LINUX_KEY_LOCK_SUFFIX)) {
++            return false;
++        }
++        final int expectedUid = getSystemTerminalUid(mCurrentUserId);
++        return expectedUid >= 0 && mWindowManagerInternal.isUidFocused(expectedUid);
++    }
++
++    private static boolean isLinuxLockKeepActiveKey(int keyCode) {
++        switch (keyCode) {
++            case KeyEvent.KEYCODE_POWER:
++            case KeyEvent.KEYCODE_SLEEP:
++            case KeyEvent.KEYCODE_SOFT_SLEEP:
++            case KeyEvent.KEYCODE_WAKEUP:
++            case KeyEvent.KEYCODE_VOLUME_UP:
++            case KeyEvent.KEYCODE_VOLUME_DOWN:
++            case KeyEvent.KEYCODE_VOLUME_MUTE:
++            case KeyEvent.KEYCODE_BRIGHTNESS_DOWN:
++            case KeyEvent.KEYCODE_BRIGHTNESS_UP:
++                return true;
++            default:
++                return false;
++        }
++    }
++
++    private static boolean isHardwareKeepActiveGesture(KeyGestureEvent event) {
++        switch (event.getKeyGestureType()) {
++            case KeyGestureEvent.KEY_GESTURE_TYPE_TOGGLE_POWER:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_SLEEP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_WAKEUP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_VOLUME_UP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_VOLUME_DOWN:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_VOLUME_MUTE:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_SYSTEM_MUTE:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_BRIGHTNESS_UP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_BRIGHTNESS_DOWN:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_KEYBOARD_BACKLIGHT_UP:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_KEYBOARD_BACKLIGHT_DOWN:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_KEYBOARD_BACKLIGHT_TOGGLE:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_SCREENSHOT_CHORD:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_GLOBAL_ACTIONS:
++            case KeyGestureEvent.KEY_GESTURE_TYPE_RINGER_TOGGLE_CHORD:
++                return true;
++            case KeyGestureEvent.KEY_GESTURE_TYPE_LAUNCH_ASSISTANT:
++                if (event.isLongPress()) {
++                    for (int code : event.getKeycodes()) {
++                        if (code == KeyEvent.KEYCODE_POWER) {
++                            return true;
++                        }
++                    }
++                }
++                return false;
++            default:
++                return false;
++        }
++    }
++
+     private void launchAiAssistant(KeyEvent event, int displayId) {
+         boolean launched = false;
+         if (mAssistUtils != null && mAssistUtils.getAssistComponentForUser(mCurrentUserId) != null) {
+-- 
+2.43.0
+

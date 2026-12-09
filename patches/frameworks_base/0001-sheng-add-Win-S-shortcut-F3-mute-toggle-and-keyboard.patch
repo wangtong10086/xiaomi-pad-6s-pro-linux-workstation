@@ -1,0 +1,268 @@
+From e918b26f6e46a484fdc9a17226e5c5b2e2822faa Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E9=AD=91=E9=AD=85=E9=AD=8D=E9=AD=89?=
+ <56984983+wangtong10086@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 00:26:48 +0800
+Subject: [PATCH 1/6] sheng: add Win+S shortcut, F3 mute toggle, and keyboard
+ LED sync
+
+Change-Id: If7da27db9d2ca24fd7b852769ef6bfd872217b21
+---
+ .../server/input/InputGestureManager.java     |  14 +-
+ .../server/input/KeyboardLedController.java   |  10 +-
+ .../server/policy/PhoneWindowManager.java     | 166 ++++++++++++++++--
+ 3 files changed, 175 insertions(+), 15 deletions(-)
+
+diff --git a/services/core/java/com/android/server/input/InputGestureManager.java b/services/core/java/com/android/server/input/InputGestureManager.java
+index 6324f6a..f91df67 100644
+--- a/services/core/java/com/android/server/input/InputGestureManager.java
++++ b/services/core/java/com/android/server/input/InputGestureManager.java
+@@ -143,8 +143,20 @@ final class InputGestureManager {
+                 createKeyGesture(
+                         KeyEvent.KEYCODE_S,
+                         KeyEvent.META_META_ON,
++                        KeyGestureEvent.KEY_GESTURE_TYPE_LAUNCH_SEARCH,
++                        /* allowCaptureByFocusedWindow = */false
++                ),
++                createKeyGesture(
++                        KeyEvent.KEYCODE_S,
++                        KeyEvent.META_META_ON | KeyEvent.META_SHIFT_ON,
+                         KeyGestureEvent.KEY_GESTURE_TYPE_TAKE_SCREENSHOT,
+-                        /* allowCaptureByFocusedWindow = */true
++                        /* allowCaptureByFocusedWindow = */false
++                ),
++                createKeyGesture(
++                        KeyEvent.KEYCODE_D,
++                        KeyEvent.META_META_ON,
++                        KeyGestureEvent.KEY_GESTURE_TYPE_HOME,
++                        /* allowCaptureByFocusedWindow = */false
+                 ),
+                 createKeyGesture(
+                         KeyEvent.KEYCODE_DEL,
+diff --git a/services/core/java/com/android/server/input/KeyboardLedController.java b/services/core/java/com/android/server/input/KeyboardLedController.java
+index a2940d5..ff76636 100644
+--- a/services/core/java/com/android/server/input/KeyboardLedController.java
++++ b/services/core/java/com/android/server/input/KeyboardLedController.java
+@@ -72,7 +72,8 @@ public final class KeyboardLedController implements InputManager.InputDeviceList
+         @Override
+         public void onReceive(Context context, Intent intent) {
+             int streamType = intent.getIntExtra(AudioManager.EXTRA_VOLUME_STREAM_TYPE, -1);
+-            if (streamType == AudioManager.USE_DEFAULT_STREAM_TYPE) {
++            if (streamType == AudioManager.USE_DEFAULT_STREAM_TYPE
++                    || streamType == AudioManager.STREAM_MUSIC) {
+                 Message msg = Message.obtain(mHandler, MSG_UPDATE_AUDIO_MUTE_LED_STATE);
+                 mHandler.sendMessage(msg);
+             }
+@@ -122,8 +123,11 @@ public final class KeyboardLedController implements InputManager.InputDeviceList
+     }
+ 
+     private void updateVolumeMuteLedState() {
+-        int color = mAudioManager.isStreamMute(AudioManager.USE_DEFAULT_STREAM_TYPE)
+-                ? Color.WHITE : Color.TRANSPARENT;
++        boolean isMuted = mAudioManager.isStreamMute(AudioManager.STREAM_MUSIC)
++                || mAudioManager.isStreamMute(AudioManager.USE_DEFAULT_STREAM_TYPE);
++        com.android.server.policy.PhoneWindowManager.writeNanosicTipsLightPacket(
++                (byte) (isMuted ? 0xF7 : 0xF3));
++        int color = isMuted ? Color.WHITE : Color.TRANSPARENT;
+         for (int i = 0; i < mKeyboardsWithVolumeMuteLed.size(); i++) {
+             InputDevice device = mKeyboardsWithVolumeMuteLed.valueAt(i);
+             if (device != null) {
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index 69fefe3..6bfca5c 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -283,6 +283,7 @@ import org.lineageos.internal.util.ActionUtils;
+ 
+ import java.io.File;
+ import java.io.FileNotFoundException;
++import java.io.FileOutputStream;
+ import java.io.FileReader;
+ import java.io.IOException;
+ import java.io.PrintWriter;
+@@ -5135,6 +5136,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         if (dispatchKeyToKeyHandlers(event)) {
+             return 0;
+         }
++        if (handleXiaomiKeyboardKey(event, displayId)) {
++            return 0;
++        }
+ 
+         // Handle special keys.
+         switch (keyCode) {
+@@ -7723,23 +7727,163 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
++    private boolean mXiaomiCapsLockOn = false;
++    private boolean mXiaomiMuteOn = false;
++    private long mLastXiaomiKeyTimeMs = 0L;
++
++    /** Writes a 66-byte Nanosic I2C tips-light command (0x2E) to /dev/nanodev0 if present. */
++    public static void writeNanosicTipsLightPacket(byte valByte) {
++        File dev = new File("/dev/nanodev0");
++        if (!dev.exists()) {
++            return;
++        }
++        byte[] packet = new byte[66];
++        packet[0] = 0x32;
++        packet[1] = 0x00;
++        packet[2] = 0x4E;
++        packet[3] = 0x31;
++        packet[4] = (byte) 0x80;
++        packet[5] = 0x38;
++        packet[6] = 0x2E;
++        packet[7] = 0x01;
++        packet[8] = valByte;
++        packet[9] = (byte) ((0x66 + (valByte & 0xFF)) & 0xFF);
++        try (FileOutputStream fos = new FileOutputStream(dev)) {
++            fos.write(packet);
++            fos.flush();
++        } catch (IOException e) {
++            Slog.w(TAG, "Failed to write Nanosic keyboard light packet: " + e.getMessage());
++        }
++    }
++
++    private void scheduleNanosicTipsLight(byte valByte) {
++        mHandler.post(() -> writeNanosicTipsLightPacket(valByte));
++        mHandler.postDelayed(() -> writeNanosicTipsLightPacket(valByte), 90);
++    }
++
++    private boolean handleXiaomiKeyboardKey(KeyEvent event, int displayId) {
++        final int keyCode = event.getKeyCode();
++        final int scanCode = event.getScanCode();
++        final boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
++        final InputDevice device = event.getDevice();
++        final boolean isXiaomiDevice = device != null && device.getVendorId() == 0x15d9;
++
++        if (isXiaomiDevice) {
++            long now = SystemClock.uptimeMillis();
++            boolean wokeFromIdle = (now - mLastXiaomiKeyTimeMs) > 10000L;
++            mLastXiaomiKeyTimeMs = now;
++            if (keyCode != KeyEvent.KEYCODE_CAPS_LOCK) {
++                boolean capsNow = event.isCapsLockOn();
++                if (wokeFromIdle || capsNow != mXiaomiCapsLockOn) {
++                    mXiaomiCapsLockOn = capsNow;
++                    scheduleNanosicTipsLight((byte) (capsNow ? 0xFD : 0xFC));
++                }
++                if (wokeFromIdle) {
++                    scheduleNanosicTipsLight((byte) (mXiaomiMuteOn ? 0xF7 : 0xF3));
++                }
++            }
++        }
++
++        if (keyCode == KeyEvent.KEYCODE_CAPS_LOCK) {
++            if (!down) {
++                boolean capsOn = (event.getDeviceId() > 0)
++                        ? event.isCapsLockOn()
++                        : !mXiaomiCapsLockOn;
++                mXiaomiCapsLockOn = capsOn;
++                scheduleNanosicTipsLight((byte) (capsOn ? 0xFD : 0xFC));
++            }
++            return false;
++        }
++
++        // Xiaomi Pad 6S Pro keyboard F3 Mute key sends scanCode 190 -> KEYCODE_F20 (333)
++        if (scanCode == 190 || keyCode == KeyEvent.KEYCODE_F20
++                || ((isXiaomiDevice || event.getDeviceId() <= 0)
++                        && (keyCode == KeyEvent.KEYCODE_F3 || keyCode == KeyEvent.KEYCODE_MUTE))) {
++            if (down && event.getRepeatCount() == 0) {
++                mHandler.post(() -> {
++                    AudioManager am = mContext.getSystemService(AudioManager.class);
++                    if (am != null) {
++                        boolean wasMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
++                        boolean nowMuted = !wasMuted;
++                        am.adjustStreamVolume(
++                                AudioManager.STREAM_MUSIC,
++                                nowMuted ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE,
++                                AudioManager.FLAG_SHOW_UI);
++                        am.setMicrophoneMute(nowMuted);
++                        mXiaomiMuteOn = nowMuted;
++                        writeNanosicTipsLightPacket((byte) (nowMuted ? 0xF7 : 0xF3));
++                        mHandler.postDelayed(
++                                () -> writeNanosicTipsLightPacket((byte) (nowMuted ? 0xF7 : 0xF3)),
++                                90);
++                    }
++                });
++            }
++            return true;
++        }
++
++        if (isXiaomiDevice) {
++            if (scanCode == 191 || keyCode == KeyEvent.KEYCODE_F21) {
++                if (!down) {
++                    mPowerManager.goToSleep(event.getEventTime(),
++                            PowerManager.GO_TO_SLEEP_REASON_POWER_BUTTON, 0);
++                }
++                return true;
++            }
++            if (scanCode == 193 || keyCode == KeyEvent.KEYCODE_F23) {
++                if (down && event.getRepeatCount() == 0) {
++                    mHandler.post(() -> {
++                        NotificationManager nm =
++                                mContext.getSystemService(NotificationManager.class);
++                        if (nm != null) {
++                            int cur = nm.getZenMode();
++                            nm.setZenMode(
++                                    cur == Settings.Global.ZEN_MODE_OFF
++                                            ? Settings.Global.ZEN_MODE_IMPORTANT_INTERRUPTIONS
++                                            : Settings.Global.ZEN_MODE_OFF,
++                                    null, TAG);
++                        }
++                    });
++                }
++                return true;
++            }
++            if (scanCode == 194 || keyCode == KeyEvent.KEYCODE_F24) {
++                if (down && event.getRepeatCount() == 0) {
++                    mHandler.post(() -> launchTargetSearchActivity(displayId));
++                }
++                return true;
++            }
++        }
++        return false;
++    }
++
+     private void launchTargetSearchActivity(int displayId) {
+-        Intent intent;
+         if (mSearchKeyTargetActivity != null) {
+-            intent = new Intent();
++            Intent intent = new Intent();
+             intent.setComponent(mSearchKeyTargetActivity);
+-        } else {
+-            intent = new Intent(Intent.ACTION_WEB_SEARCH);
++            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
++                    | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
++            try {
++                startActivityAsUser(intent, UserHandle.CURRENT_OR_SELF, displayId);
++                return;
++            } catch (ActivityNotFoundException ignore) {
++                Slog.e(TAG, "Could not resolve activity with : "
++                        + mSearchKeyTargetActivity.flattenToString()
++                        + " name.");
++            }
+         }
+-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
++        Intent webSearchIntent = new Intent(Intent.ACTION_WEB_SEARCH);
++        webSearchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                 | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+-        try {
+-            startActivityAsUser(intent, UserHandle.CURRENT_OR_SELF, displayId);
+-        } catch (ActivityNotFoundException ignore) {
+-            Slog.e(TAG, "Could not resolve activity with : "
+-                    + intent.getComponent().flattenToString()
+-                    + " name.");
++        if (mPackageManager != null && mPackageManager.resolveActivityAsUser(
++                webSearchIntent, PackageManager.MATCH_DEFAULT_ONLY, mCurrentUserId) != null) {
++            try {
++                startActivityAsUser(webSearchIntent, UserHandle.CURRENT_OR_SELF, displayId);
++                return;
++            } catch (ActivityNotFoundException ignore) {
++                Slog.w(TAG, "Could not start ACTION_WEB_SEARCH");
++            }
+         }
++        launchAllAppsAction();
+     }
+ 
+     /** A helper class to check button override permission. */
+-- 
+2.43.0
+

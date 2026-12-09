@@ -8,8 +8,10 @@
 
 #include <QMetaObject>
 #include <QRegion>
+#include <QTimer>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -91,12 +93,18 @@ private:
         KWin::GraphicsBuffer *buffer = nullptr;
         QMetaObject::Connection destroyedConn;
         State state = State::Registering;
-        bool inFlightToAndroid = false;
+        uint32_t inFlightCount = 0;
         KWin::GraphicsBuffer *inFlightRef = nullptr;
         std::shared_ptr<KWin::SyncReleasePoint> inFlightReleasePoint;
         int releaseFenceFd = -1;
         std::unique_ptr<QSocketNotifier> releaseFenceNotifier;
         uint64_t lastUsedSeq = 0;
+    };
+
+    enum class MultiPlaneResult {
+        Ready,
+        HoldTransient,
+        FallbackToGL,
     };
 
     bool ensureDummyTarget(const QSize &nativeSize);
@@ -105,10 +113,13 @@ private:
     void gpuWaitFenceFd(KWin::FileDescriptor &&fenceFd);
     void clearDirectCache(bool notifyAndroid);
     bool evictOneDirectBuf(const uint32_t *protectedIds = nullptr, size_t protectedCount = 0);
+    bool isLatchedOnAnyPlane(uint32_t bufId) const;
     void finishDirectBufRelease(uint32_t bufId);
     void onDirectBufDestroyed(uint32_t bufId);
+    void onDirectHoldFallbackTimeout();
     void markSwapchainSlotsFullDirty();
-    bool tryPrepareMultiPlaneScanout();
+    void probeVisibleVideoSurfaces() const;
+    MultiPlaneResult tryPrepareMultiPlaneScanout();
     bool registerDirectBuf(KWin::GraphicsBuffer *buffer, uint32_t width, uint32_t height,
                            uint32_t format, uint32_t strideBytes, uint32_t offsetBytes,
                            uint64_t modifier, int dmabufFd,
@@ -141,6 +152,10 @@ private:
     bool m_directScanoutEnabled = true;
     bool m_multiPlaneEnabled = true;
     bool m_waitingForDirectBufRelease = false;
+    std::chrono::nanoseconds m_directBufHoldStartNs{0};
+    bool m_directBufHoldTimedOut = false;
+    const char *m_lastMultiPlaneFallbackReason = "unknown";
+    QTimer m_directHoldFallbackTimer;
     bool m_loggedDirectScanoutActive = false;
     uint32_t m_loggedMultiPlaneCount = 0;
     uint32_t m_loggedDirectRejectMask = 0;

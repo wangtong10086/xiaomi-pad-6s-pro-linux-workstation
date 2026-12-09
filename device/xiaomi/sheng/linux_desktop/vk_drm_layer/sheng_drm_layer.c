@@ -37,6 +37,10 @@ typedef struct InstanceData {
     PFN_vkGetPhysicalDeviceProperties next_get_pdev_props;
     PFN_vkGetPhysicalDeviceProperties2 next_get_pdev_props2;
     PFN_vkGetPhysicalDeviceProperties2KHR next_get_pdev_props2_khr;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR next_get_surface_support;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR next_get_surface_caps;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR next_get_surface_formats;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR next_get_surface_present_modes;
     ShengWsiInstFuncs wsi;
     struct InstanceData *next;
 } InstanceData;
@@ -228,6 +232,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL sheng_CreateInstance(
         *pInstance, "vkGetPhysicalDeviceProperties2");
     data->next_get_pdev_props2_khr = (PFN_vkGetPhysicalDeviceProperties2KHR)next_gipa(
         *pInstance, "vkGetPhysicalDeviceProperties2KHR");
+    data->next_get_surface_support = (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)next_gipa(
+        *pInstance, "vkGetPhysicalDeviceSurfaceSupportKHR");
+    data->next_get_surface_caps = (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)next_gipa(
+        *pInstance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    data->next_get_surface_formats = (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)next_gipa(
+        *pInstance, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    data->next_get_surface_present_modes = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)next_gipa(
+        *pInstance, "vkGetPhysicalDeviceSurfacePresentModesKHR");
     data->wsi.get_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(
         *pInstance, "vkGetPhysicalDeviceMemoryProperties");
     data->wsi.get_fmt_props2 = (PFN_vkGetPhysicalDeviceFormatProperties2)next_gipa(
@@ -289,6 +301,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL sheng_CreateWaylandSurfaceKHR(
     if (!inst || !inst->wsi.next_create_wl_surface || !pCreateInfo || !pSurface) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (!pCreateInfo->display || !pCreateInfo->surface) {
+        DBG("CreateWaylandSurfaceKHR rejecting null display=%p or wl_surface=%p",
+            (void *)pCreateInfo->display, (void *)pCreateInfo->surface);
+        *pSurface = VK_NULL_HANDLE;
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
     VkResult res = inst->wsi.next_create_wl_surface(instance, pCreateInfo, pAllocator, pSurface);
     if (res == VK_SUCCESS) {
         sheng_wsi_register_surface(instance, *pSurface, pCreateInfo->display, pCreateInfo->surface);
@@ -300,11 +318,96 @@ static VKAPI_ATTR void VKAPI_CALL sheng_DestroySurfaceKHR(
     VkInstance instance,
     VkSurfaceKHR surface,
     const VkAllocationCallbacks *pAllocator) {
+    if (!surface) {
+        return;
+    }
     sheng_wsi_unregister_surface(surface);
     InstanceData *inst = find_instance(instance);
     if (inst && inst->wsi.next_destroy_surface) {
         inst->wsi.next_destroy_surface(instance, surface, pAllocator);
     }
+}
+
+/*
+ * Qt 6.8 QWaylandVulkanInstance::supportsPresent() calls
+ * vkGetPhysicalDeviceSurfaceSupportKHR() without checking if surfaceForWindow()
+ * returned VK_NULL_HANDLE (which happens transiently during popup reset when
+ * wl_surface is NULL). libvulkan's terminator dereferences surface->platform
+ * and SIGSEGVs. Guard all four VK_KHR_surface physical-device queries against
+ * VK_NULL_HANDLE; for SurfaceSupportKHR on a non-CPU GPU, Qt has already
+ * checked vkGetPhysicalDeviceWaylandPresentationSupportKHR() immediately prior,
+ * so returning VK_TRUE preserves QRhi initialization while swapchain creation
+ * cleanly waits for a live wl_surface.
+ */
+static VKAPI_ATTR VkResult VKAPI_CALL sheng_GetPhysicalDeviceSurfaceSupportKHR(
+    VkPhysicalDevice physicalDevice,
+    uint32_t queueFamilyIndex,
+    VkSurfaceKHR surface,
+    VkBool32 *pSupported) {
+    if (!pSupported) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    InstanceData *inst = find_instance(physicalDevice);
+    if (!surface) {
+        *pSupported = (inst && !is_cpu_device(inst, physicalDevice)) ? VK_TRUE : VK_FALSE;
+        DBG("GetPhysicalDeviceSurfaceSupportKHR null surface -> supported=%u", *pSupported);
+        return VK_SUCCESS;
+    }
+    if (!inst || !inst->next_get_surface_support) {
+        *pSupported = VK_FALSE;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return inst->next_get_surface_support(physicalDevice, queueFamilyIndex, surface, pSupported);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sheng_GetPhysicalDeviceSurfaceCapabilitiesKHR(
+    VkPhysicalDevice physicalDevice,
+    VkSurfaceKHR surface,
+    VkSurfaceCapabilitiesKHR *pSurfaceCapabilities) {
+    if (!surface) {
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    InstanceData *inst = find_instance(physicalDevice);
+    if (!inst || !inst->next_get_surface_caps) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return inst->next_get_surface_caps(physicalDevice, surface, pSurfaceCapabilities);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sheng_GetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice physicalDevice,
+    VkSurfaceKHR surface,
+    uint32_t *pSurfaceFormatCount,
+    VkSurfaceFormatKHR *pSurfaceFormats) {
+    if (!surface) {
+        if (pSurfaceFormatCount) {
+            *pSurfaceFormatCount = 0;
+        }
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    InstanceData *inst = find_instance(physicalDevice);
+    if (!inst || !inst->next_get_surface_formats) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return inst->next_get_surface_formats(physicalDevice, surface, pSurfaceFormatCount, pSurfaceFormats);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL sheng_GetPhysicalDeviceSurfacePresentModesKHR(
+    VkPhysicalDevice physicalDevice,
+    VkSurfaceKHR surface,
+    uint32_t *pPresentModeCount,
+    VkPresentModeKHR *pPresentModes) {
+    if (!surface) {
+        if (pPresentModeCount) {
+            *pPresentModeCount = 0;
+        }
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    InstanceData *inst = find_instance(physicalDevice);
+    if (!inst || !inst->next_get_surface_present_modes) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return inst->next_get_surface_present_modes(physicalDevice, surface, pPresentModeCount, pPresentModes);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL sheng_EnumerateDeviceExtensionProperties(
@@ -739,6 +842,18 @@ sheng_GetPhysicalDeviceProcAddr(VkInstance instance, const char *pName) {
     if (strcmp(pName, "vkCreateDevice") == 0) {
         return (PFN_vkVoidFunction)sheng_CreateDevice;
     }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceSupportKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceSupportKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceCapabilitiesKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceFormatsKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfacePresentModesKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfacePresentModesKHR;
+    }
 
     InstanceData *inst = find_instance(instance);
     if (inst && inst->next_gpdp) {
@@ -817,6 +932,18 @@ sheng_GetInstanceProcAddr(VkInstance instance, const char *pName) {
     if (strcmp(pName, "vkCreateDevice") == 0) {
         return (PFN_vkVoidFunction)sheng_CreateDevice;
     }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceSupportKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceSupportKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceCapabilitiesKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceFormatsKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfacePresentModesKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfacePresentModesKHR;
+    }
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
         return (PFN_vkVoidFunction)sheng_GetDeviceProcAddr;
     }
@@ -828,6 +955,18 @@ sheng_GetInstanceProcAddr(VkInstance instance, const char *pName) {
     }
     if (strcmp(pName, "vkDestroySurfaceKHR") == 0) {
         return (PFN_vkVoidFunction)sheng_DestroySurfaceKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceSupportKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceSupportKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceCapabilitiesKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfaceFormatsKHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceSurfacePresentModesKHR") == 0) {
+        return (PFN_vkVoidFunction)sheng_GetPhysicalDeviceSurfacePresentModesKHR;
     }
     if (strcmp(pName, "vkCreateSwapchainKHR") == 0) {
         return (PFN_vkVoidFunction)sheng_CreateSwapchainKHR;

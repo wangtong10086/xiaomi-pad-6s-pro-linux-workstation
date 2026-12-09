@@ -196,6 +196,13 @@ void ShengHwcBackend::discardPendingOutputFrame()
     }
 }
 
+void ShengHwcBackend::notifyUserActivity()
+{
+    if (m_output) {
+        m_output->notifyUserActivity();
+    }
+}
+
 ShengHwcEglBackend *ShengHwcBackend::eglBackend() const
 {
     return m_eglBackend;

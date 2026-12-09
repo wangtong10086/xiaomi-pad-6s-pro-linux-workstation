@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -52,6 +53,10 @@
 
 #ifndef DRM_FORMAT_MOD_QCOM_COMPRESSED
 #define DRM_FORMAT_MOD_QCOM_COMPRESSED 0x0500000000000001ULL
+#endif
+
+#ifndef DRM_FORMAT_P010
+#define DRM_FORMAT_P010 fourcc_code('P', '0', '1', '0')
 #endif
 
 #ifndef EGL_PLATFORM_SURFACELESS_MESA
@@ -70,7 +75,37 @@ namespace sheng_hwc {
 
 namespace {
 
-constexpr size_t kMaxDirectScanoutCache = 24;
+constexpr size_t kMaxDirectScanoutCache = 30;
+constexpr std::chrono::milliseconds kMaxDirectBufHoldDuration{75};
+constexpr int kDirectHoldSafetyTimerMs = 80;
+constexpr uint32_t kMaxDirectBufInFlightPerEntry = 4;
+
+std::chrono::nanoseconds steadyNowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch());
+}
+
+bool isVideoDrmFormat(uint32_t format)
+{
+    switch (format) {
+    case DRM_FORMAT_NV12:
+    case DRM_FORMAT_NV21:
+    case DRM_FORMAT_P010:
+    case DRM_FORMAT_YUV420:
+    case DRM_FORMAT_YVU420:
+    case DRM_FORMAT_YUYV:
+    case DRM_FORMAT_UYVY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isStaticShellWindow(const KWin::Window *window)
+{
+    return window && (window->isDock() || window->isDesktop());
+}
 
 bool isDirectScanoutFormatAllowed(uint32_t format, uint64_t modifier)
 {
@@ -157,23 +192,55 @@ struct MultiPlaneCandidate {
     uint32_t offset = 0;
     uint64_t modifier = 0;
     int dmabufFd = -1;
+    QRectF srcBox;
     QRect srcRect;
     QRect dstRect;
     bool opaque = false;
     float alpha = 1.0f;
 };
 
+bool surfaceSubtreeHasVideoSignal(KWin::SurfaceItem *item)
+{
+    if (!item || !item->isVisible()) {
+        return false;
+    }
+    if (item->contentType() == KWin::ContentType::Video) {
+        return true;
+    }
+    if (auto *waylandSi = qobject_cast<KWin::SurfaceItemWayland *>(item); waylandSi && waylandSi->surface()) {
+        if (KWin::GraphicsBuffer *buf = waylandSi->surface()->buffer()) {
+            if (const KWin::DmaBufAttributes *attrs = buf->dmabufAttributes(); attrs && isVideoDrmFormat(attrs->format)) {
+                return true;
+            }
+        }
+    }
+    const QList<KWin::Item *> children = item->childItems();
+    for (KWin::Item *child : children) {
+        if (auto *childSurf = qobject_cast<KWin::SurfaceItem *>(child)) {
+            if (surfaceSubtreeHasVideoSignal(childSurf)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool collectSubtreeCandidates(KWin::SurfaceItem *item,
                               KWin::Window *window,
                               KWin::Output *output,
                               const QRect &fullPhysRect,
+                              bool allowStaticShellEffects,
                               std::vector<MultiPlaneCandidate> &topToBottom,
                               QRegion &occludedLogical,
                               QRegion &occludedPhys,
-                              uint32_t &rejectMask)
+                              uint32_t &rejectMask,
+                              bool &sawVideoSurface)
 {
     if (!item || !item->isVisible()) {
         return true;
+    }
+    if (item->contentType() == KWin::ContentType::Video) {
+        sawVideoSurface = true;
     }
     const QList<KWin::Item *> children = item->sortedChildItems();
     auto it = children.rbegin();
@@ -186,7 +253,7 @@ bool collectSubtreeCandidates(KWin::SurfaceItem *item,
             const QRect childRect = child->mapToScene(child->boundingRect()).toAlignedRect();
             if (!regionActuallyContains(occludedLogical, childRect)) {
                 auto *childSurf = qobject_cast<KWin::SurfaceItem *>(child);
-                if (!childSurf || !collectSubtreeCandidates(childSurf, window, output, fullPhysRect, topToBottom, occludedLogical, occludedPhys, rejectMask)) {
+                if (!childSurf || !collectSubtreeCandidates(childSurf, window, output, fullPhysRect, allowStaticShellEffects, topToBottom, occludedLogical, occludedPhys, rejectMask, sawVideoSurface)) {
                     return false;
                 }
             }
@@ -195,8 +262,10 @@ bool collectSubtreeCandidates(KWin::SurfaceItem *item,
 
     const QRectF sceneRectF = item->mapToScene(QRectF(QPointF(0, 0), item->size()));
     const QRect sceneRect = sceneRectF.toAlignedRect();
-    if (!sceneRect.isEmpty() && !regionActuallyContains(occludedLogical, sceneRect)) {
-        if (topToBottom.size() >= kMaxDirectPlanes || item->hasEffects()) {
+    const QRect visibleSceneRect = sceneRect.intersected(output->geometry());
+    if (!sceneRect.isEmpty() && (visibleSceneRect.isEmpty() || !regionActuallyContains(occludedLogical, visibleSceneRect))) {
+        const bool surfHasBlockingEffects = item->hasEffects() && !allowStaticShellEffects;
+        if (topToBottom.size() >= kMaxDirectPlanes || surfHasBlockingEffects) {
             if ((rejectMask & (1u << 10)) == 0) {
                 rejectMask |= (1u << 10);
                 qInfo("ShengHwcEglLayer: multi-plane skip (planes=%zu/max=%u or surfHasEffects=%d win=%s)",
@@ -218,6 +287,9 @@ bool collectSubtreeCandidates(KWin::SurfaceItem *item,
             return false;
         }
         const KWin::DmaBufAttributes *attrs = buf->dmabufAttributes();
+        if (attrs && isVideoDrmFormat(attrs->format)) {
+            sawVideoSurface = true;
+        }
         if (!attrs || attrs->planeCount != 1 || attrs->offset[0] != 0 || !attrs->fd[0].isValid()
             || attrs->width <= 0 || attrs->height <= 0) {
             if ((rejectMask & (1u << 12)) == 0) {
@@ -254,15 +326,16 @@ bool collectSubtreeCandidates(KWin::SurfaceItem *item,
 
         const qreal scale = output->scale();
         const QRectF localRect = sceneRectF.translated(-output->geometryF().topLeft());
-        const QRect dstRect(
-            static_cast<int>(std::lround(localRect.x() * scale)),
-            static_cast<int>(std::lround(localRect.y() * scale)),
-            static_cast<int>(std::lround(localRect.width() * scale)),
-            static_cast<int>(std::lround(localRect.height() * scale)));
-        if (dstRect.width() <= 0 || dstRect.height() <= 0 || !fullPhysRect.contains(dstRect)) {
+        const int dstL = static_cast<int>(std::lround(localRect.left() * scale));
+        const int dstT = static_cast<int>(std::lround(localRect.top() * scale));
+        const int dstR = static_cast<int>(std::lround(localRect.right() * scale));
+        const int dstB = static_cast<int>(std::lround(localRect.bottom() * scale));
+        const QRect dstRect(dstL, dstT, dstR - dstL, dstB - dstT);
+        const QRect clippedDst = dstRect.intersected(fullPhysRect);
+        if (dstRect.width() <= 0 || dstRect.height() <= 0 || clippedDst.isEmpty()) {
             if ((rejectMask & (1u << 15)) == 0) {
                 rejectMask |= (1u << 15);
-                qInfo("ShengHwcEglLayer: multi-plane skip (dstRect=%d,%d %dx%d outside %dx%d win=%s)",
+                qInfo("ShengHwcEglLayer: multi-plane skip (dstRect=%d,%d %dx%d offscreen vs %dx%d win=%s)",
                       dstRect.x(), dstRect.y(), dstRect.width(), dstRect.height(),
                       fullPhysRect.width(), fullPhysRect.height(), qPrintable(window->resourceClass()));
             }
@@ -270,20 +343,40 @@ bool collectSubtreeCandidates(KWin::SurfaceItem *item,
         }
 
         const QRectF srcBox = item->bufferSourceBox();
-        const QRect srcRect(
+        const QRect rawSrcRect(
             static_cast<int>(std::lround(srcBox.x())),
             static_cast<int>(std::lround(srcBox.y())),
             static_cast<int>(std::lround(srcBox.width())),
             static_cast<int>(std::lround(srcBox.height())));
         const QRect bufBounds(0, 0, attrs->width, attrs->height);
-        if (srcRect.width() <= 0 || srcRect.height() <= 0 || !bufBounds.contains(srcRect)) {
+        if (srcBox.width() <= 0.0 || srcBox.height() <= 0.0
+            || rawSrcRect.width() <= 0 || rawSrcRect.height() <= 0
+            || !bufBounds.contains(rawSrcRect)) {
             if ((rejectMask & (1u << 16)) == 0) {
                 rejectMask |= (1u << 16);
                 qInfo("ShengHwcEglLayer: multi-plane skip (srcRect=%d,%d %dx%d buf=%dx%d win=%s)",
-                      srcRect.x(), srcRect.y(), srcRect.width(), srcRect.height(),
+                      rawSrcRect.x(), rawSrcRect.y(), rawSrcRect.width(), rawSrcRect.height(),
                       attrs->width, attrs->height, qPrintable(window->resourceClass()));
             }
             return false;
+        }
+
+        QRect srcRect = rawSrcRect;
+        if (clippedDst != dstRect) {
+            const double scaleX = srcBox.width() / static_cast<double>(dstRect.width());
+            const double scaleY = srcBox.height() / static_cast<double>(dstRect.height());
+            const double cl = srcBox.x() + static_cast<double>(clippedDst.x() - dstRect.x()) * scaleX;
+            const double ct = srcBox.y() + static_cast<double>(clippedDst.y() - dstRect.y()) * scaleY;
+            const double cr = srcBox.x() + static_cast<double>(clippedDst.x() + clippedDst.width() - dstRect.x()) * scaleX;
+            const double cb = srcBox.y() + static_cast<double>(clippedDst.y() + clippedDst.height() - dstRect.y()) * scaleY;
+            const int rx = std::clamp(static_cast<int>(std::lround(cl)), 0, attrs->width - 1);
+            const int ry = std::clamp(static_cast<int>(std::lround(ct)), 0, attrs->height - 1);
+            const int rr = std::clamp(static_cast<int>(std::lround(cr)), rx + 1, attrs->width);
+            const int rb = std::clamp(static_cast<int>(std::lround(cb)), ry + 1, attrs->height);
+            srcRect = QRect(rx, ry, rr - rx, rb - ry);
+            if (srcRect.width() <= 0 || srcRect.height() <= 0 || !bufBounds.contains(srcRect)) {
+                return false;
+            }
         }
 
         const float alpha = static_cast<float>(std::clamp(window->opacity() * item->opacity(), 0.0, 1.0));
@@ -302,26 +395,36 @@ bool collectSubtreeCandidates(KWin::SurfaceItem *item,
             // wallpaper behind maximized Chrome) so SDM MultiRect can pack vertically disjoint
             // planes onto the same SSPP hardware pipes and avoid scanning occluded pixels.
             QRect effSrcRect = srcRect;
-            QRect effDstRect = dstRect;
+            QRect effDstRect = clippedDst;
             if (!occludedPhys.isEmpty()) {
-                const QRegion uncoveredPhys = QRegion(dstRect) - occludedPhys;
+                const QRegion uncoveredPhys = QRegion(clippedDst) - occludedPhys;
                 if (uncoveredPhys.isEmpty()) {
                     goto traverse_below_children;
                 }
-                const QRect cropDst = uncoveredPhys.boundingRect().intersected(dstRect);
-                if (!cropDst.isEmpty() && cropDst != dstRect && srcRect.size() == dstRect.size()) {
-                    effSrcRect = QRect(srcRect.x() + (cropDst.x() - dstRect.x()),
-                                       srcRect.y() + (cropDst.y() - dstRect.y()),
-                                       cropDst.width(), cropDst.height());
-                    effDstRect = cropDst;
+                const QRect cropDst = uncoveredPhys.boundingRect().intersected(clippedDst);
+                if (!cropDst.isEmpty() && cropDst != clippedDst) {
+                    const double scaleX = static_cast<double>(srcRect.width()) / static_cast<double>(clippedDst.width());
+                    const double scaleY = static_cast<double>(srcRect.height()) / static_cast<double>(clippedDst.height());
+                    const int cx = std::clamp(srcRect.x() + static_cast<int>(std::lround(static_cast<double>(cropDst.x() - clippedDst.x()) * scaleX)),
+                                              srcRect.x(), srcRect.x() + srcRect.width() - 1);
+                    const int cy = std::clamp(srcRect.y() + static_cast<int>(std::lround(static_cast<double>(cropDst.y() - clippedDst.y()) * scaleY)),
+                                              srcRect.y(), srcRect.y() + srcRect.height() - 1);
+                    const int cr = std::clamp(srcRect.x() + static_cast<int>(std::lround(static_cast<double>(cropDst.x() + cropDst.width() - clippedDst.x()) * scaleX)),
+                                              cx + 1, srcRect.x() + srcRect.width());
+                    const int cb = std::clamp(srcRect.y() + static_cast<int>(std::lround(static_cast<double>(cropDst.y() + cropDst.height() - clippedDst.y()) * scaleY)),
+                                              cy + 1, srcRect.y() + srcRect.height());
+                    if (cr > cx && cb > cy) {
+                        effSrcRect = QRect(cx, cy, cr - cx, cb - cy);
+                        effDstRect = cropDst;
+                    }
                 }
             }
 
             if (fullyOpaque) {
-                occludedLogical += sceneRect;
-                occludedPhys += dstRect;
+                occludedLogical += visibleSceneRect;
+                occludedPhys += clippedDst;
             } else if (alpha >= 0.999f && !surfOpaque.isEmpty()) {
-                occludedLogical += item->mapToScene(surfOpaque);
+                occludedLogical += (item->mapToScene(surfOpaque) & output->geometry());
             }
 
             MultiPlaneCandidate cand{};
@@ -334,6 +437,7 @@ bool collectSubtreeCandidates(KWin::SurfaceItem *item,
             cand.offset = attrs->offset[0];
             cand.modifier = attrs->modifier;
             cand.dmabufFd = attrs->fd[0].get();
+            cand.srcBox = srcBox;
             cand.srcRect = effSrcRect;
             cand.dstRect = effDstRect;
             cand.opaque = fullyOpaque;
@@ -349,7 +453,7 @@ traverse_below_children:
             const QRect childRect = child->mapToScene(child->boundingRect()).toAlignedRect();
             if (!regionActuallyContains(occludedLogical, childRect)) {
                 auto *childSurf = qobject_cast<KWin::SurfaceItem *>(child);
-                if (!childSurf || !collectSubtreeCandidates(childSurf, window, output, fullPhysRect, topToBottom, occludedLogical, occludedPhys, rejectMask)) {
+                if (!childSurf || !collectSubtreeCandidates(childSurf, window, output, fullPhysRect, allowStaticShellEffects, topToBottom, occludedLogical, occludedPhys, rejectMask, sawVideoSurface)) {
                     return false;
                 }
             }
@@ -371,6 +475,10 @@ ShengHwcEglLayer::ShengHwcEglLayer(KWin::Output *output, ShengHwcEglBackend *bac
     bool mpValid = false;
     const int mpEnv = qEnvironmentVariableIntValue("SHENG_HWC_MULTI_PLANE", &mpValid);
     m_multiPlaneEnabled = !(mpValid && mpEnv == 0);
+
+    m_directHoldFallbackTimer.setSingleShot(true);
+    m_directHoldFallbackTimer.setInterval(kDirectHoldSafetyTimerMs);
+    connect(&m_directHoldFallbackTimer, &QTimer::timeout, this, &ShengHwcEglLayer::onDirectHoldFallbackTimeout);
 }
 
 ShengHwcEglLayer::~ShengHwcEglLayer()
@@ -440,11 +548,14 @@ void ShengHwcEglLayer::releaseDummyTarget()
 
 void ShengHwcEglLayer::clearDirectCache(bool notifyAndroid)
 {
+    m_directHoldFallbackTimer.stop();
+    m_directBufHoldStartNs = std::chrono::nanoseconds::zero();
+    m_directBufHoldTimedOut = false;
     m_pendingDirectBufId = 0;
     m_hasPendingMultiPlane = false;
     m_latchedPlaneCount = 0;
     m_latchedPlaneBufIds.fill(0);
-    std::vector<KWin::GraphicsBuffer *> refsToRelease;
+    std::vector<std::pair<KWin::GraphicsBuffer *, uint32_t>> refsToRelease;
     refsToRelease.reserve(m_directById.size());
     std::vector<uint32_t> idsToUnregister;
     if (notifyAndroid) {
@@ -465,10 +576,11 @@ void ShengHwcEglLayer::clearDirectCache(bool notifyAndroid)
             entry->releaseFenceFd = -1;
         }
         entry->inFlightReleasePoint.reset();
-        if (entry->inFlightRef) {
-            refsToRelease.push_back(std::exchange(entry->inFlightRef, nullptr));
+        const uint32_t count = std::exchange(entry->inFlightCount, 0u);
+        KWin::GraphicsBuffer *ref = std::exchange(entry->inFlightRef, nullptr);
+        if (ref && count > 0) {
+            refsToRelease.emplace_back(ref, count);
         }
-        entry->inFlightToAndroid = false;
         if (notifyAndroid) {
             idsToUnregister.push_back(id);
         }
@@ -489,9 +601,25 @@ void ShengHwcEglLayer::clearDirectCache(bool notifyAndroid)
             m_backend->backend()->sendUnregisterDirectBuf(id);
         }
     }
-    for (KWin::GraphicsBuffer *buf : refsToRelease) {
-        buf->unref();
+    for (const auto &[buf, count] : refsToRelease) {
+        for (uint32_t i = 0; i < count; ++i) {
+            buf->unref();
+        }
     }
+}
+
+bool ShengHwcEglLayer::isLatchedOnAnyPlane(uint32_t bufId) const
+{
+    if (bufId == 0) {
+        return false;
+    }
+    const uint32_t count = std::min(m_latchedPlaneCount, kMaxDirectPlanes);
+    for (uint32_t p = 0; p < count; ++p) {
+        if (m_latchedPlaneBufIds[p] == bufId) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ShengHwcEglLayer::evictOneDirectBuf(const uint32_t *protectedIds, size_t protectedCount)
@@ -499,7 +627,7 @@ bool ShengHwcEglLayer::evictOneDirectBuf(const uint32_t *protectedIds, size_t pr
     uint32_t victimId = 0;
     uint64_t oldestSeq = UINT64_MAX;
     for (const auto &[id, entry] : m_directById) {
-        if (!entry || entry->inFlightToAndroid || entry->inFlightRef || entry->releaseFenceNotifier) {
+        if (!entry || entry->inFlightCount > 0 || entry->inFlightRef || entry->releaseFenceNotifier) {
             continue;
         }
         bool isProtected = false;
@@ -582,7 +710,7 @@ void ShengHwcEglLayer::finishDirectBufRelease(uint32_t bufId)
         ::close(entry.releaseFenceFd);
         entry.releaseFenceFd = -1;
     }
-    entry.inFlightToAndroid = false;
+    const uint32_t remaining = std::exchange(entry.inFlightCount, 0u);
     for (uint32_t p = 0; p < kMaxDirectPlanes; ++p) {
         if (m_latchedPlaneBufIds[p] == bufId) {
             m_latchedPlaneBufIds[p] = 0;
@@ -591,14 +719,31 @@ void ShengHwcEglLayer::finishDirectBufRelease(uint32_t bufId)
     entry.inFlightReleasePoint.reset();
     KWin::GraphicsBuffer *ref = std::exchange(entry.inFlightRef, nullptr);
     if (ref) {
-        ref->unref();
+        const uint32_t unrefs = remaining > 0 ? remaining : 1u;
+        for (uint32_t i = 0; i < unrefs; ++i) {
+            ref->unref();
+        }
     }
     if (m_waitingForDirectBufRelease) {
         m_waitingForDirectBufRelease = false;
+        m_directHoldFallbackTimer.stop();
         addRepaint(QRect(0, 0, 1, 1));
         if (m_output && m_output->renderLoop()) {
             m_output->renderLoop()->scheduleRepaint();
         }
+    }
+}
+
+void ShengHwcEglLayer::onDirectHoldFallbackTimeout()
+{
+    if (!m_waitingForDirectBufRelease) {
+        return;
+    }
+    m_waitingForDirectBufRelease = false;
+    m_directBufHoldTimedOut = true;
+    addRepaint(QRect(0, 0, 1, 1));
+    if (m_output && m_output->renderLoop()) {
+        m_output->renderLoop()->scheduleRepaint();
     }
 }
 
@@ -651,8 +796,9 @@ void ShengHwcEglLayer::onDirectBufAck(uint32_t bufId, bool accepted)
         return;
     }
     it->second->state = accepted ? DirectBufEntry::State::Ready : DirectBufEntry::State::Rejected;
-    if (accepted && m_waitingForDirectBufRelease) {
+    if (m_waitingForDirectBufRelease) {
         m_waitingForDirectBufRelease = false;
+        m_directHoldFallbackTimer.stop();
         addRepaint(QRect(0, 0, 1, 1));
         if (m_output && m_output->renderLoop()) {
             m_output->renderLoop()->scheduleRepaint();
@@ -667,6 +813,24 @@ void ShengHwcEglLayer::releaseDirectBuf(uint32_t bufId, KWin::FileDescriptor &&r
         return;
     }
     DirectBufEntry &entry = *it->second;
+    if (entry.inFlightCount > 1) {
+        // Released from an older plane index after an atomic plane-index shift; the newer plane
+        // still owns and scans out the exact same read-only buffer, so keep it latched and only
+        // drop the extra reference count.
+        entry.inFlightCount--;
+        if (entry.inFlightRef) {
+            entry.inFlightRef->unref();
+        }
+        if (m_waitingForDirectBufRelease) {
+            m_waitingForDirectBufRelease = false;
+            m_directHoldFallbackTimer.stop();
+            addRepaint(QRect(0, 0, 1, 1));
+            if (m_output && m_output->renderLoop()) {
+                m_output->renderLoop()->scheduleRepaint();
+            }
+        }
+        return;
+    }
     if (entry.inFlightReleasePoint && releaseFenceFd.isValid()) {
         entry.inFlightReleasePoint->addReleaseFence(releaseFenceFd);
     }
@@ -702,6 +866,14 @@ bool ShengHwcEglLayer::doImportScanoutBuffer(KWin::GraphicsBuffer *buffer, const
                                              KWin::RenderingIntent intent, const std::shared_ptr<KWin::OutputFrame> &frame)
 {
     (void)frame;
+
+    // When multi-plane direct scanout is enabled, handle 1-plane fullscreen and 2..4-plane
+    // desktop uniformly via tryPrepareMultiPlaneScanout() (SHWC_TYPE_PRESENT_LAYERS) so
+    // transitions between 1 and N planes never bounce between ShengLinuxMain and ShengLinuxPlane*
+    // and always preserve explicit sync (bufferReleasePoint) and kPlaneFlagReuseBuf.
+    if (m_multiPlaneEnabled) {
+        return false;
+    }
 
     if (!m_directScanoutEnabled || !m_swapchainActive || !buffer || !m_output || !m_backend || !m_backend->backend()) {
         return false;
@@ -783,13 +955,13 @@ bool ShengHwcEglLayer::doImportScanoutBuffer(KWin::GraphicsBuffer *buffer, const
     }
     DirectBufEntry &entry = *entryIt->second;
     entry.lastUsedSeq = ++m_directUseSeq;
-    if (entry.state != DirectBufEntry::State::Ready || entry.inFlightToAndroid || entry.inFlightRef || entry.releaseFenceNotifier) {
+    if (entry.state != DirectBufEntry::State::Ready || entry.inFlightCount > 0 || entry.inFlightRef || entry.releaseFenceNotifier) {
         return false;
     }
 
     buffer->ref();
     entry.inFlightRef = buffer;
-    entry.inFlightToAndroid = true;
+    entry.inFlightCount = 1;
     markSwapchainSlotsFullDirty();
 
     m_latchedPlaneCount = 0;
@@ -809,26 +981,60 @@ bool ShengHwcEglLayer::doImportScanoutBuffer(KWin::GraphicsBuffer *buffer, const
     return true;
 }
 
-bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
+void ShengHwcEglLayer::probeVisibleVideoSurfaces() const
 {
+    if (!m_output) {
+        return;
+    }
+    KWin::Workspace *ws = KWin::workspace();
+    if (!ws) {
+        return;
+    }
+    const QList<KWin::Window *> &stack = ws->stackingOrder();
+    for (int i = stack.count() - 1; i >= 0; --i) {
+        KWin::Window *window = stack[i];
+        if (!window || window->isDeleted() || !window->isOnOutput(m_output)) {
+            continue;
+        }
+        KWin::WindowItem *wi = window->windowItem();
+        if (!wi || !wi->isVisible() || window->opacity() <= 0.0) {
+            continue;
+        }
+        if (surfaceSubtreeHasVideoSignal(wi->surfaceItem())) {
+            static_cast<ShengHwcOutput *>(m_output)->notifyMediaActivity();
+            return;
+        }
+    }
+}
+
+ShengHwcEglLayer::MultiPlaneResult ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
+{
+    auto fallbackGl = [this](const char *reason) -> MultiPlaneResult {
+        m_directBufHoldStartNs = std::chrono::nanoseconds::zero();
+        m_directBufHoldTimedOut = false;
+        m_directHoldFallbackTimer.stop();
+        m_lastMultiPlaneFallbackReason = reason;
+        return MultiPlaneResult::FallbackToGL;
+    };
+
     if (!m_directScanoutEnabled || !m_multiPlaneEnabled || !m_swapchainActive
         || !m_output || !m_backend || !m_backend->backend()) {
-        return false;
+        return fallbackGl("disabled-or-no-swapchain");
     }
     auto *shengOutput = static_cast<ShengHwcOutput *>(m_output);
     const bool visible = !shengOutput->isInhibitedByVisibility() && shengOutput->queryDisplayVisible();
     if (!visible || m_swapchainSize != m_output->modeSize()) {
-        return false;
+        return fallbackGl("invisible-or-size-mismatch");
     }
     if (m_output->transform() != KWin::OutputTransform::Kind::Normal) {
-        return false;
+        return fallbackGl("transform");
     }
     if (KWin::effects && (KWin::effects->blocksDirectScanout() || KWin::effects->hasActiveFullScreenEffect())) {
         if ((m_loggedMultiPlaneRejectMask & 1u) == 0) {
             m_loggedMultiPlaneRejectMask |= 1u;
             qInfo("ShengHwcEglLayer: multi-plane skip (effect blocks direct scanout)");
         }
-        return false;
+        return fallbackGl("effect-blocks");
     }
 
     // Require hardware cursor whenever a pointer cursor is visible on this output so the
@@ -837,7 +1043,11 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
         if (const KWin::Cursor *cursor = cursors->currentCursor(); cursor && cursor->isOnOutput(m_output)) {
             KWin::OutputLayer *cursorLyr = m_backend->cursorLayer(m_output);
             if (!cursorLyr || !cursorLyr->isEnabled()) {
-                return false;
+                if ((m_loggedMultiPlaneRejectMask & (1u << 6)) == 0) {
+                    m_loggedMultiPlaneRejectMask |= (1u << 6);
+                    qInfo("ShengHwcEglLayer: multi-plane skip (hw cursor layer not enabled)");
+                }
+                return fallbackGl("hw-cursor-disabled");
             }
         }
     }
@@ -845,14 +1055,18 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
     KWin::Workspace *ws = KWin::workspace();
     KWin::WorkspaceScene *scene = KWin::Compositor::self() ? KWin::Compositor::self()->scene() : nullptr;
     if (!ws || !scene) {
-        return false;
+        return fallbackGl("no-scene");
     }
 
     if (KWin::Item *overlay = scene->overlayItem()) {
         const auto overlayChildren = overlay->childItems();
         for (KWin::Item *c : overlayChildren) {
             if (c && c->isVisible()) {
-                return false;
+                if ((m_loggedMultiPlaneRejectMask & (1u << 7)) == 0) {
+                    m_loggedMultiPlaneRejectMask |= (1u << 7);
+                    qInfo("ShengHwcEglLayer: multi-plane skip (scene overlayItem visible)");
+                }
+                return fallbackGl("overlay-visible");
             }
         }
     }
@@ -863,6 +1077,7 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
     QRegion occludedPhys;
     std::vector<MultiPlaneCandidate> topToBottom;
     topToBottom.reserve(kMaxDirectPlanes);
+    bool sawVideoSurface = false;
 
     const QList<KWin::Window *> &stack = ws->stackingOrder();
     for (int i = stack.count() - 1; i >= 0; --i) {
@@ -879,45 +1094,76 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
             continue;
         }
 
-        if (!window->isClient() || wi->hasEffects() || window->isInteractiveMove() || window->isInteractiveResize()) {
+        const bool isStaticShell = isStaticShellWindow(window);
+        // Static Plasma shell docks/desktops can retain non-blocking ItemEffects (e.g. background
+        // contrast/blur hints) even when completely idle while blocksDirectScanout() and
+        // hasActiveFullScreenEffect() are false; allow them to participate as direct planes.
+        const bool allowStaticShellEffects = isStaticShell && window->opacity() >= 0.999
+            && !window->isInteractiveMove() && !window->isInteractiveResize();
+        const bool hasBlockingWindowEffect = wi->hasEffects() && !allowStaticShellEffects;
+
+        if (!window->isClient() || hasBlockingWindowEffect || window->isInteractiveMove() || window->isInteractiveResize()) {
             if ((m_loggedMultiPlaneRejectMask & (1u << 2)) == 0) {
                 m_loggedMultiPlaneRejectMask |= (1u << 2);
-                qInfo("ShengHwcEglLayer: multi-plane skip (win=%s isClient=%d hasEffects=%d move=%d resize=%d)",
-                      qPrintable(window->resourceClass()), window->isClient() ? 1 : 0,
-                      wi->hasEffects() ? 1 : 0, window->isInteractiveMove() ? 1 : 0,
-                      window->isInteractiveResize() ? 1 : 0);
+                qInfo("ShengHwcEglLayer: multi-plane skip (win=%s type=%d isClient=%d hasEffects=%d move=%d resize=%d)",
+                      qPrintable(window->resourceClass()), static_cast<int>(window->windowType()),
+                      window->isClient() ? 1 : 0, wi->hasEffects() ? 1 : 0,
+                      window->isInteractiveMove() ? 1 : 0, window->isInteractiveResize() ? 1 : 0);
             }
-            return false;
-        }
-        if (wi->decorationItem() && wi->decorationItem()->isVisible()) {
-            if ((m_loggedMultiPlaneRejectMask & (1u << 3)) == 0) {
-                m_loggedMultiPlaneRejectMask |= (1u << 3);
-                qInfo("ShengHwcEglLayer: multi-plane skip (decorationItem visible win=%s)",
-                      qPrintable(window->resourceClass()));
-            }
-            return false;
-        }
-        // Floating windows with drop shadows fall back to GL so shadows stay intact; allow docked
-        // Plasma panels (which may carry a 1px edge ShadowItem) to participate as a direct HWC plane.
-        if (!window->isDock() && wi->shadowItem() && wi->shadowItem()->isVisible()) {
-            if ((m_loggedMultiPlaneRejectMask & (1u << 4)) == 0) {
-                m_loggedMultiPlaneRejectMask |= (1u << 4);
-                qInfo("ShengHwcEglLayer: multi-plane skip (shadowItem visible win=%s)",
-                      qPrintable(window->resourceClass()));
-            }
-            return false;
+            return fallbackGl("window-effect-or-move-resize");
         }
 
         KWin::SurfaceItem *rootSurface = wi->surfaceItem();
-        if (!rootSurface || !rootSurface->isVisible()) {
-            return false;
+        const QRect rootSurfSceneRect = rootSurface
+            ? rootSurface->mapToScene(QRectF(QPointF(0, 0), rootSurface->size())).toAlignedRect().intersected(outputLogicalRect)
+            : QRect();
+
+        if (KWin::DecorationItem *deco = wi->decorationItem(); deco && deco->isVisible()) {
+            const QRect decoRect = deco->mapToScene(deco->boundingRect()).toAlignedRect().intersected(outputLogicalRect);
+            const QRegion decoExposed = QRegion(decoRect) - occludedLogical - QRegion(rootSurfSceneRect);
+            if (!decoExposed.isEmpty()) {
+                if ((m_loggedMultiPlaneRejectMask & (1u << 3)) == 0) {
+                    m_loggedMultiPlaneRejectMask |= (1u << 3);
+                    qInfo("ShengHwcEglLayer: multi-plane skip (decorationItem visible win=%s type=%d)",
+                          qPrintable(window->resourceClass()), static_cast<int>(window->windowType()));
+                }
+                return fallbackGl("decoration-visible");
+            }
         }
-        if (!collectSubtreeCandidates(rootSurface, window, m_output, fullPhysRect, topToBottom, occludedLogical, occludedPhys, m_loggedMultiPlaneRejectMask)) {
-            return false;
+        // Floating windows with exposed drop shadows fall back to GL so shadows stay intact;
+        // allow static Plasma dock/desktop surfaces and windows whose shadow margins are completely
+        // off-screen or occluded to stay on direct HWC planes.
+        if (!isStaticShell) {
+            if (KWin::ShadowItem *shadow = wi->shadowItem(); shadow && shadow->isVisible()) {
+                const QRect shadowRect = shadow->mapToScene(shadow->boundingRect()).toAlignedRect().intersected(outputLogicalRect);
+                const QRegion shadowExposed = QRegion(shadowRect) - occludedLogical - QRegion(rootSurfSceneRect);
+                if (!shadowExposed.isEmpty()) {
+                    if ((m_loggedMultiPlaneRejectMask & (1u << 4)) == 0) {
+                        m_loggedMultiPlaneRejectMask |= (1u << 4);
+                        qInfo("ShengHwcEglLayer: multi-plane skip (shadowItem visible win=%s type=%d)",
+                              qPrintable(window->resourceClass()), static_cast<int>(window->windowType()));
+                    }
+                    return fallbackGl("shadow-visible");
+                }
+            }
+        }
+
+        if (!rootSurface || !rootSurface->isVisible()) {
+            return fallbackGl("no-root-surface");
+        }
+        if (!collectSubtreeCandidates(rootSurface, window, m_output, fullPhysRect, allowStaticShellEffects, topToBottom, occludedLogical, occludedPhys, m_loggedMultiPlaneRejectMask, sawVideoSurface)) {
+            if (sawVideoSurface) {
+                shengOutput->notifyMediaActivity();
+            }
+            return fallbackGl("subtree-rejected");
         }
         if (regionActuallyContains(occludedLogical, outputLogicalRect)) {
             break;
         }
+    }
+
+    if (sawVideoSurface) {
+        shengOutput->notifyMediaActivity();
     }
 
     if (topToBottom.empty() || !regionActuallyContains(occludedLogical, outputLogicalRect)) {
@@ -928,7 +1174,7 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
                   topToBottom.size(), occB.x(), occB.y(), occB.width(), occB.height(),
                   outputLogicalRect.width(), outputLogicalRect.height());
         }
-        return false;
+        return fallbackGl("uncovered");
     }
 
     std::reverse(topToBottom.begin(), topToBottom.end());
@@ -938,7 +1184,11 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
     for (uint32_t i = 0; i < planeCount; ++i) {
         for (uint32_t j = i + 1; j < planeCount; ++j) {
             if (topToBottom[i].buffer == topToBottom[j].buffer) {
-                return false;
+                if ((m_loggedMultiPlaneRejectMask & (1u << 8)) == 0) {
+                    m_loggedMultiPlaneRejectMask |= (1u << 8);
+                    qInfo("ShengHwcEglLayer: multi-plane skip (duplicate buffer across planes %u and %u)", i, j);
+                }
+                return fallbackGl("duplicate-buffer");
             }
         }
     }
@@ -954,6 +1204,7 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
     }
 
     bool allReady = true;
+    const char *notReadyReason = "direct-buf-not-ready";
     std::array<DirectBufEntry *, kMaxDirectPlanes> entries{};
     std::array<bool, kMaxDirectPlanes> reuseBuf{};
 
@@ -969,46 +1220,70 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
                 protectedIds[protectedCount++] = newIt->second;
             }
             allReady = false;
+            notReadyReason = "direct-buf-registering";
             continue;
         }
         auto entryIt = m_directById.find(idIt->second);
         if (entryIt == m_directById.end() || !entryIt->second) {
             m_directIdByBuffer.erase(idIt);
             allReady = false;
+            notReadyReason = "direct-buf-missing";
             continue;
         }
         DirectBufEntry &entry = *entryIt->second;
         entry.lastUsedSeq = ++m_directUseSeq;
         if (entry.state == DirectBufEntry::State::Rejected) {
-            return false;
+            return fallbackGl("direct-buf-rejected");
         }
         if (entry.state != DirectBufEntry::State::Ready) {
             allReady = false;
+            notReadyReason = "direct-buf-registering";
             continue;
         }
-        const bool canReuse = (p < m_latchedPlaneCount && m_latchedPlaneBufIds[p] == entry.bufId
-                               && entry.inFlightToAndroid && !entry.releaseFenceNotifier);
-        if (!canReuse && (entry.inFlightToAndroid || entry.inFlightRef || entry.releaseFenceNotifier)) {
+        const bool samePlaneReuse = (p < m_latchedPlaneCount && m_latchedPlaneBufIds[p] == entry.bufId
+                                     && entry.inFlightCount > 0 && !entry.releaseFenceNotifier);
+        const bool planeIndexShift = !samePlaneReuse && entry.inFlightCount > 0
+            && entry.inFlightCount < kMaxDirectBufInFlightPerEntry
+            && isLatchedOnAnyPlane(entry.bufId) && !entry.releaseFenceNotifier;
+        const bool freshFree = (entry.inFlightCount == 0 && !entry.inFlightRef && !entry.releaseFenceNotifier);
+        if (!samePlaneReuse && !planeIndexShift && !freshFree) {
             allReady = false;
+            notReadyReason = entry.releaseFenceNotifier ? "direct-buf-release-fence" : "direct-buf-in-flight";
             continue;
         }
         entries[p] = &entry;
-        reuseBuf[p] = canReuse;
+        reuseBuf[p] = samePlaneReuse;
     }
 
     if (!allReady) {
-        // Trigger a single follow-up composite once the pending direct-buf ACK or
-        // release arrives so static Idle Desktop / Maximized windows promote straight
-        // back to multi-plane direct scanout without waiting for further damage.
+        // Trigger a follow-up composite once the pending direct-buf ACK or release arrives.
+        // When multi-plane scanout is ALREADY active on screen, hold the latched hardware planes
+        // cleanly for up to kMaxDirectBufHoldDuration (75ms, covering a full 30Hz SF scanout during
+        // 30Hz -> 60/144Hz transitions) instead of tearing down ShengLinuxPlane* for a 1-frame GL bounce.
+        const auto now = steadyNowNs();
+        if (m_latchedPlaneCount > 0 && !m_directBufHoldTimedOut) {
+            if (m_directBufHoldStartNs.count() == 0) {
+                m_directBufHoldStartNs = now;
+            }
+            if ((now - m_directBufHoldStartNs) < kMaxDirectBufHoldDuration) {
+                m_waitingForDirectBufRelease = true;
+                if (!m_directHoldFallbackTimer.isActive()) {
+                    m_directHoldFallbackTimer.start();
+                }
+                return MultiPlaneResult::HoldTransient;
+            }
+        }
         m_waitingForDirectBufRelease = true;
-        return false;
+        return fallbackGl(notReadyReason);
     }
     m_waitingForDirectBufRelease = false;
+    m_directBufHoldStartNs = std::chrono::nanoseconds::zero();
+    m_directBufHoldTimedOut = false;
+    m_directHoldFallbackTimer.stop();
 
     ShwcPresentLayers batch{};
     batch.layer_count = planeCount;
     batch.flags = 0;
-    const qreal scale = m_output->scale();
 
     for (uint32_t p = 0; p < planeCount; ++p) {
         const MultiPlaneCandidate &cand = topToBottom[p];
@@ -1030,22 +1305,31 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
         if (!reuseBuf[p]) {
             const QRegion surfDmg = cand.surfaceItem->damage();
             if (!surfDmg.isEmpty() && surfDmg != KWin::infiniteRegion()) {
-                const QRect lb = surfDmg.boundingRect();
-                const QRect mappedDmg = QRectF(lb.x() * scale, lb.y() * scale,
-                                               lb.width() * scale, lb.height() * scale)
-                                            .toAlignedRect()
-                                            .intersected(QRect(0, 0, cand.srcRect.width(), cand.srcRect.height()));
-                if (!mappedDmg.isEmpty()) {
-                    desc.dmg_x = cand.srcRect.x() + mappedDmg.x();
-                    desc.dmg_y = cand.srcRect.y() + mappedDmg.y();
-                    desc.dmg_w = mappedDmg.width();
-                    desc.dmg_h = mappedDmg.height();
+                const QSizeF surfSize = cand.surfaceItem->size();
+                if (surfSize.width() > 0.0 && surfSize.height() > 0.0) {
+                    const QRect lb = surfDmg.boundingRect();
+                    const double sx = cand.srcBox.width() / surfSize.width();
+                    const double sy = cand.srcBox.height() / surfSize.height();
+                    const QRect bufDmg = QRectF(cand.srcBox.x() + lb.x() * sx,
+                                                cand.srcBox.y() + lb.y() * sy,
+                                                lb.width() * sx,
+                                                lb.height() * sy)
+                                             .toAlignedRect()
+                                             .intersected(cand.srcRect);
+                    if (!bufDmg.isEmpty()) {
+                        desc.dmg_x = bufDmg.x();
+                        desc.dmg_y = bufDmg.y();
+                        desc.dmg_w = bufDmg.width();
+                        desc.dmg_h = bufDmg.height();
+                    }
                 }
             }
             cand.buffer->ref();
             entry.inFlightRef = cand.buffer;
-            entry.inFlightReleasePoint = cand.surfaceItem->bufferReleasePoint();
-            entry.inFlightToAndroid = true;
+            entry.inFlightCount++;
+            if (!entry.inFlightReleasePoint) {
+                entry.inFlightReleasePoint = cand.surfaceItem->bufferReleasePoint();
+            }
             cand.surfaceItem->destroyPixmap();
         }
         cand.surfaceItem->resetDamage();
@@ -1072,7 +1356,7 @@ bool ShengHwcEglLayer::tryPrepareMultiPlaneScanout()
               batch.layers[0].dst_x, batch.layers[0].dst_y,
               (batch.layers[0].flags & kPlaneFlagOpaque) ? " opaque" : " alpha");
     }
-    return true;
+    return MultiPlaneResult::Ready;
 }
 
 void ShengHwcEglLayer::resetSwapchain()
@@ -1272,9 +1556,11 @@ std::optional<KWin::OutputLayerBeginFrameInfo> ShengHwcEglLayer::doBeginFrame()
     // Fast path (P1): try multi-plane zero-copy direct scanout BEFORE touching EGL/Zink at all.
     // Returning std::nullopt skips paintPass()/endFrame() while WaylandCompositor still invokes
     // present() (which sends atomic SHWC_TYPE_PRESENT_LAYERS) and framePass().
-    if (tryPrepareMultiPlaneScanout()) {
+    const MultiPlaneResult mpRes = tryPrepareMultiPlaneScanout();
+    if (mpRes == MultiPlaneResult::Ready || mpRes == MultiPlaneResult::HoldTransient) {
         return std::nullopt;
     }
+    probeVisibleVideoSurfaces();
 
     m_backend->makeCurrent();
 
@@ -1430,7 +1716,8 @@ bool ShengHwcEglLayer::consumePendingPresent(uint32_t &slotIndexOut, QRect &dama
         m_latchedPlaneBufIds.fill(0);
         if (m_loggedMultiPlaneCount != 0) {
             m_loggedMultiPlaneCount = 0;
-            qInfo("ShengHwcEglLayer: multi-plane direct scanout -> GL fallback");
+            qInfo("ShengHwcEglLayer: multi-plane direct scanout -> GL fallback (reason=%s)",
+                  m_lastMultiPlaneFallbackReason ? m_lastMultiPlaneFallbackReason : "unknown");
         }
     }
 
@@ -1624,10 +1911,18 @@ bool ShengHwcCursorLayer::importCursorSwapchain(const ShwcCursorInit &init, cons
     qInfo("ShengHwcCursorLayer: imported %u hardware cursor slots (%dx%d fmt=0x%x stride=%u)",
           m_slotCount, size.width(), size.height(), drmFormat, init.slot_descs[0].stride_bytes);
 
-    // Promote any currently visible stationary cursor to the hardware plane immediately.
-    QMetaObject::invokeMethod(this, []() {
+    // Promote any currently visible stationary cursor to the hardware plane immediately,
+    // then schedule a lightweight primary repaint so even a static desktop promotes straight
+    // to multi-plane direct scanout once cursorLayer->isEnabled() becomes true.
+    QMetaObject::invokeMethod(this, [this]() {
         if (auto *cursors = KWin::Cursors::self()) {
             Q_EMIT cursors->currentCursorChanged(cursors->currentCursor());
+        }
+        if (m_output && m_output->renderLoop() && m_backend) {
+            if (KWin::OutputLayer *primary = m_backend->primaryLayer(m_output)) {
+                primary->addRepaint(QRect(0, 0, 1, 1));
+                m_output->renderLoop()->scheduleRepaint();
+            }
         }
     }, Qt::QueuedConnection);
     return true;

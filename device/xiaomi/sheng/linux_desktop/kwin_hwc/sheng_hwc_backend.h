@@ -75,6 +75,7 @@ public:
     bool sendSetNightLight(bool active, uint32_t temperature, float r, float g, float b);
     bool sendClipboardNotify(const QByteArray &utf8Text);
     void pingWakeSocket(char marker = 'W');
+    void notifyUserActivity();
 
 Q_SIGNALS:
     void clipboardSetRequested(const QByteArray &utf8Text);
